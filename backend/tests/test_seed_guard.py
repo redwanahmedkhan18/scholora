@@ -83,6 +83,10 @@ def test_reset_false_does_not_wipe(monkeypatch):
         pass
 
     class _FakeSession:
+        def get(self, *args, **kwargs):
+            # An empty installation: no settings row yet, so the seed proceeds to create one.
+            return None
+
         def add(self, *args, **kwargs):
             raise _Stop
 

@@ -493,7 +493,9 @@ def marketing_links(campaign: Optional[str] = None, db: Session = Depends(get_db
     s = db.get(SiteSetting, 1)
     if s is None:  # created by migration/seed; absence is a real outage, not empty links
         raise HTTPException(status_code=503, detail="Site settings are not initialised")
-    base = (s.site_url or "").rstrip("/")
+    # Fall back to the configured public origin: `site_url` is empty on an install whose
+    # canonical URL has not been set yet, and relative UTM links would be useless.
+    base = (s.site_url or settings.public_site_url or "").rstrip("/")
     camp = None
     if campaign:
         camp = db.execute(select(AdCampaign).where(AdCampaign.slug == campaign)).scalars().first()

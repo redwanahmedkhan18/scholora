@@ -338,7 +338,8 @@ dashboard. Every one of them has a working default except where marked.
 | `REDIS_URL` | Cache and rate-limit store. Empty means an in-process fallback (single process only) |
 | `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` | Task broker (Redis). Empty means the in-process scheduler handles the schedule |
 | `SCHEDULER_ENABLED` | `false` in production, where Celery beat owns the schedule |
-| `CORS_ORIGINS`, `CORS_ORIGIN_REGEX`, `PUBLIC_SITE_URL` | Browser origins allowed to call the API; `https://` only in production |
+| `CORS_ORIGINS`, `CORS_ORIGIN_REGEX` | Browser origins allowed to call the API; `https://` only in production |
+| `PUBLIC_SITE_URL` | **The backend's public origin** and a **required production setting**. It builds the absolute links in transactional email and is the site's own CORS origin. In production `validate_deployment()` refuses to start unless it is an absolute `https` origin on a non-loopback host — no path, query, fragment or credentials — so an unset value (which defaults to `localhost`) is a startup error naming this variable. Empty/`localhost` is accepted in development only |
 | `INTERNAL_API_TOKEN` | Shared with the Next.js build so server-side rendering is not rate-limited |
 | `INTERNAL_API_URL` | **Required by the frontend build**: absolute origin of the API |
 | `NEXT_SITE_URL` | **The canonical production site origin** — e.g. `https://scholora-6ela.vercel.app`. Feeds canonical tags, Open Graph, JSON-LD, `robots.txt` and `sitemap.xml` through a single `SITE_URL`. Server-only (no `NEXT_PUBLIC_` prefix) because only server code reads it. Falls back to the Vercel deployment URL, then to `localhost` in development only; **a production build fails rather than publishing localhost canonicals**. Changing it requires a new deployment — the value is read at build time |
@@ -472,6 +473,43 @@ deployment origin with `NEXT_SITE_URL`, and treat the database value as data to 
 A missing or misspelled site-origin variable is a silent failure by nature: the site still returns
 `200`, pages still render, and only the sitemap and metadata are wrong. Verify after deploying with
 `curl -s https://<domain>/sitemap.xml | grep -c localhost` — the answer must be `0`.
+
+**The backend side of the same contract.** `site_settings.site_url` is the stored canonical origin,
+and it has two rules:
+
+* **No localhost default.** The column used to default to `http://localhost:3000`, so a fresh
+  deployment that never configured anything seeded a localhost origin and published it in 209
+  sitemap entries while every page still returned `200`. It now defaults to empty ("not
+  configured"), and the seed writes `PUBLIC_SITE_URL` instead.
+* **One validation policy.** `app/core/origins.py` holds it: absolute `http(s)`, origin only (no
+  path, query, fragment or credentials), trailing slash stripped, and in production `https` on a
+  non-loopback host. The seed and `PUT /api/v1/admin/settings` both use it, so a loopback or
+  plain-http value cannot be introduced by any normal path.
+
+**Seeding is environment-aware and non-destructive.** A fresh install writes the validated
+`PUBLIC_SITE_URL`. In production a missing, plain-http or loopback value is a hard error — the seed
+refuses rather than publish localhost. Re-running the seed leaves an existing row untouched, so an
+administrator's configured origin and every other SEO field survive. `python -m app.seed` defaults
+to `reset=True`, which wipes and rebuilds a **development** database and is refused outright in
+production; use `run(reset=False)` to seed without wiping.
+
+No migration is required for any of this: the change is to the ORM-side default and to validation,
+and the column was already `NOT NULL`.
+
+**Production startup refuses to run without a usable `PUBLIC_SITE_URL`.** `validate_deployment()`
+asserts it first, by name, before the CORS checks. It is not cosmetic: the value builds the
+absolute links in verification and reset email, and it is the site's own allowed CORS origin. An
+empty value used to start cleanly and fall back to the hard-coded `https://scholara.com.bd` in
+outbound mail, while a value like `https://user:pass@host` started cleanly and embedded that
+credential in every email link. Both now fail at boot with a message naming the variable —
+previously the failure surfaced as `Production CORS origin … must use https://`, which pointed an
+operator at the wrong setting.
+
+The literal is gone from the renderer as well, not just from the startup gate. `email_templates`
+used to substitute `https://scholara.com.bd` when the variable was empty, and the CLI mail paths
+(`app.mgmt_admin`) never run the application lifespan, so the startup check could not protect them.
+In production the renderer now defers to the same origin policy and raises instead of inventing a
+host; development keeps a loopback link base.
 
 **Provider facts this repository still cannot confirm.** The plan and instance type of the Render
 service, whether the value currently set in Vercel matches the origin above, the Supabase backup

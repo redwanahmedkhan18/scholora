@@ -233,6 +233,18 @@ test("the serialised settings payload cannot echo a stale database origin", () =
   assert.match(api, /site_url:\s*publishedOrigin\(\{ site_url: seo\.site_url \}\)/);
 });
 
+test("an unconfigured database origin (empty string) falls back instead of publishing blank", () => {
+  // Campaign 12H removed the localhost column default, so "not configured" is now an empty
+  // string rather than http://localhost:3000. Neither may reach public output.
+  withEnv({ NODE_ENV: "production", NEXT_SITE_URL: PRODUCTION_ORIGIN }, () => {
+    assert.equal(resolvePublishedOrigin({ site_url: "" }), PRODUCTION_ORIGIN);
+    assert.equal(resolvePublishedOrigin({ site_url: "   " }), PRODUCTION_ORIGIN);
+  });
+  withEnv({ NODE_ENV: "development" }, () => {
+    assert.equal(resolvePublishedOrigin({ site_url: "" }), resolveSiteUrl());
+  });
+});
+
 test("12. no production resolution path can yield a localhost origin", () => {
   // Every production-shaped environment must resolve to a real origin or throw. This is what
   // keeps `localhost:3000` out of the sitemap, canonical tags, Open Graph and JSON-LD.

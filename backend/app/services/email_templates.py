@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from app.core.config import settings
+from app.core.origins import require_public_origin
 
 #: Substrings that must never appear in an outgoing message body. Used by tests and by
 #: `assert_safe` below, which is a cheap last line of defence against a careless future caller.
@@ -31,7 +32,20 @@ class RenderedEmail:
 
 
 def site_url() -> str:
-    return (settings.public_site_url or "https://scholara.com.bd").rstrip("/")
+    """The public origin every absolute link in a message is built on.
+
+    Production defers to the shared policy instead of a literal. The previous fallback was a
+    hard-coded ``https://scholara.com.bd``: nothing in this repository verifies that domain, and
+    the CLI mail paths (``mgmt_admin``) never run the application lifespan, so the startup gate
+    does not protect them — a production operator with an unusable ``PUBLIC_SITE_URL`` would have
+    sent links pointing at a domain nobody configured. Missing or invalid now raises.
+    Development keeps the loopback origin, which is where those links belong locally.
+    """
+    if settings.is_production:
+        return require_public_origin(
+            settings.public_site_url, environment="production", field="PUBLIC_SITE_URL"
+        )
+    return (settings.public_site_url or "http://localhost:3000").rstrip("/")
 
 
 def _escape(value: str) -> str:

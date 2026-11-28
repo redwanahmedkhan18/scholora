@@ -37,6 +37,7 @@ from app.core.deps import (
     require_role,
     require_staff,
 )
+from app.core.origins import require_public_origin
 from app.core.security import create_access_token, verify_password
 from app.models.content import (
     AdCampaign,
@@ -554,6 +555,17 @@ def _validate_settings_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
             elif key == "facebook_page_url":
                 text = str(value or "").strip()
                 clean[key] = validation.normalize_facebook_url(text) if text else None
+            elif key == "site_url":
+                # The canonical public origin is not just another URL field: it is published in
+                # every canonical tag, Open Graph URL and JSON-LD block. It goes through the
+                # shared origin policy, so a loopback or plain-http value cannot be introduced
+                # in production even through a direct API call. Empty explicitly clears it.
+                text = str(value or "").strip()
+                clean[key] = (
+                    require_public_origin(text, environment=settings.environment, field="Site URL")
+                    if text
+                    else ""
+                )
             elif key in SETTINGS_URL_FIELDS:
                 text = str(value or "").strip()
                 clean[key] = (validation.normalize_https_url(text, field=key.replace("_", " "),

@@ -650,6 +650,71 @@ and leaves the setting as a development fallback; `flattenSettings` also normali
 Because the value is read during prerendering, a change only takes effect on the **next
 deployment**; the previously built artifact keeps whatever origin it was built with.
 
+### 12.3 Backend canonical-origin policy and seed integrity
+
+```
+app/core/origins.py          one policy
+  normalize_site_origin()      absolute http(s), origin only, no credentials/query/fragment,
+  require_public_origin()      trailing slash stripped; production also requires https + non-loopback
+        │
+        ├─► app/seed.py::initialize_site_settings()      fresh install / re-seed
+        └─► PUT /api/v1/admin/settings   (field `site_url`)
+```
+
+`site_settings.site_url` is a flat `String(300)` column on the single settings row. It used to
+carry `default="http://localhost:3000"`, and the seed wrote that literal, so a fresh production
+deployment that configured nothing published a localhost canonical origin everywhere — 209 sitemap
+entries, canonical tags, Open Graph and JSON-LD — while every page still returned `200`. Two
+changes close that hole without a migration:
+
+* the ORM default is now the empty string, so "not configured" is representable and localhost is
+  not an implicit value;
+* the seed resolves `PUBLIC_SITE_URL` through `require_public_origin()`, which **raises** in
+  production for a missing, plain-http or loopback origin. A deployment that cannot name its own
+  public origin fails at seed time rather than publishing an unusable canonical URL.
+
+`initialize_site_settings()` is idempotent and non-destructive: it returns an existing row
+untouched, filling only an empty `site_url`. The previous code called
+`db.add(SiteSetting(id=1, …))` unconditionally, so a second run collided on the primary key.
+`python -m app.seed` keeps `reset=True` as its default — a deliberate destructive reset for
+development, refused in production — so non-destructive seeding is `run(reset=False)`.
+
+Note the deliberate asymmetry: the **frontend** refuses to *render* localhost canonicals in a
+production build (12.2), and the **backend** refuses to *store* them (12.3). The frontend makes the
+environment authoritative, so a stale row cannot leak into output; the backend keeps the stored data
+truthful, so a future install cannot recreate the defect.
+
+### 12.4 Production startup gate on the backend origin
+
+```
+uvicorn app.main:app
+  └─ lifespan()
+       └─ settings.validate_deployment()      ← fail-closed, before any request is served
+            ├─ PUBLIC_SITE_URL                 ← checked first, by name
+            └─ CORS_ORIGINS / secrets / internal token
+```
+
+`PUBLIC_SITE_URL` is not decorative. It builds the absolute links in verification and reset email
+(`services/email_templates.py`), and it is the site's own allowed CORS origin
+(`Settings.cors_origin_list`). Its default is `http://localhost:3000` for development convenience,
+so a production deployment that never set it would otherwise email links to `localhost`.
+
+It is validated **first** in the gate, because the CORS loop already rejected a loopback origin —
+but with the message *“Production CORS origin 'http://localhost:3000' must use https://”*, which
+names the wrong variable and leaves the operator editing `CORS_ORIGINS` while `PUBLIC_SITE_URL` stays
+broken. Two values used to pass entirely: `""` (falling back to the hard-coded
+`https://scholara.com.bd` in outbound mail) and `https://user:pass@host` (embedding the credential in
+every email link). Both now fail at boot.
+
+The hard-coded domain is gone from the renderer too. `email_templates.site_url()` used to substitute
+`https://scholara.com.bd` for an empty value, and `app.mgmt_admin`'s mail commands never run the
+lifespan above, so the startup gate could not reach them. The renderer now defers to
+`require_public_origin()` in production and raises; development keeps a loopback base.
+
+The seed is not part of startup. Nothing in `app/` imports it; `scripts/dev.sh` runs it for
+development and provisioning runs `python -m app.seed` once, so its fail-closed behaviour is a
+provisioning error, not a serving-path risk.
+
 Keeping this in `scripts/api-readiness.mjs` with an injectable clock and `fetch` is deliberate:
 it lets `tests/api-readiness.test.ts` pin every row above — plus the ambiguous cap, the deadline
 bound and the credential redaction — in milliseconds, with no network and no real waiting.

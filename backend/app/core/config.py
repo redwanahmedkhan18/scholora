@@ -5,6 +5,8 @@ from typing import List
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.core.origins import require_public_origin
+
 # Published values that must never be accepted in production. They are intentionally
 # case-insensitive; a "Dev-Secret-Change-Me" is no safer than the original.
 #: Values that name a *shared bypass* rather than a secret. INTERNAL_API_TOKEN is sent by the
@@ -317,6 +319,18 @@ class Settings(BaseSettings):
 
         if env not in {"production", "prod"}:
             return
+
+        # PUBLIC_SITE_URL is the origin used for absolute links in transactional email and as the
+        # site's own CORS origin, so a wrong value is user-visible and, in the credentials case,
+        # discloses a secret in every outbound message. It is checked FIRST and by name: the
+        # https-loop below reports a CORS problem when the real fault is this variable, which
+        # sends an operator to edit CORS_ORIGINS and leaves the actual defect in place.
+        try:
+            require_public_origin(
+                self.public_site_url, environment=env, field="PUBLIC_SITE_URL"
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
 
         if self.cors_allows_any_origin:
             raise RuntimeError(

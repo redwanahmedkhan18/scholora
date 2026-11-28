@@ -10,11 +10,13 @@ from datetime import date, datetime, timedelta, timezone
 
 from slugify import slugify
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app import seed_data as D
 from app.core import mfa
 from app.core.config import settings
 from app.core.database import Base, SessionLocal, engine
+from app.core.origins import require_public_origin
 from app.core.security import hash_password
 from app.models.content import (
     AdCampaign,
@@ -116,6 +118,83 @@ def demo_users_allowed() -> bool:
     """
     return bool(settings.dev_seed_enabled) and not settings.is_production
 
+def seeded_site_origin() -> str:
+    """The canonical origin a fresh install writes into ``site_settings.site_url``.
+
+    It is whatever ``PUBLIC_SITE_URL`` says, validated by the same policy the settings API
+    uses. In production a missing, plain-http or loopback value is a hard error: an install
+    that cannot name its own public origin must fail loudly rather than seed
+    ``http://localhost:3000`` and publish it to search engines on every page.
+    """
+    try:
+        return require_public_origin(
+            settings.public_site_url,
+            environment=settings.environment,
+            field="PUBLIC_SITE_URL",
+        )
+    except ValueError as exc:
+        raise RuntimeError(
+            f"[seed] refusing to initialise the canonical site URL: {exc} "
+            "Set PUBLIC_SITE_URL to the deployed HTTPS origin before seeding."
+        ) from exc
+
+
+def initialize_site_settings(db: Session) -> SiteSetting:
+    """Create the singleton settings row, or leave an existing one exactly as it is.
+
+    Idempotent on purpose. The previous version called ``db.add(SiteSetting(id=1, ...))``
+    unconditionally, so a second run collided on the primary key, and a blind upsert would
+    clobber whatever an administrator had configured. An existing row is preserved; the only
+    thing that can change is an *empty* canonical URL, which is filled from the environment.
+    """
+    origin = seeded_site_origin()
+    existing = db.get(SiteSetting, 1)
+    if existing is not None:
+        if not (existing.site_url or "").strip():
+            existing.site_url = origin
+            log.info("seed: filled an unconfigured site_url from PUBLIC_SITE_URL")
+        else:
+            log.info("seed: preserving the administrator's configured site_url")
+        return existing
+
+    row = SiteSetting(
+        id=1, brand_name="Scholara", brand_short="Scholara",
+        tagline="Global Education Intelligence & Application Platform",
+        primary_color="#0f3d8a", accent_color="#f59e0b",
+        about_short=("Scholara is an Uttara-based international education consultancy that pairs licensed counselors "
+                     "with a verified university, programme, scholarship and faculty database, so Bangladeshi students "
+                     "can research a study option properly before they ever speak to anyone."),
+        office_address="House 12, Road 7, Sector 4, Uttara, Dhaka 1230, Bangladesh",
+        office_hours="Saturday - Thursday, 10:00 - 19:00 (Friday closed)",
+        phones=["+880 1700-000000", "+880 2-58900000"],
+        emails=["info@scholara.com.bd", "admissions@scholara.com.bd"],
+        map_embed_url="https://www.google.com/maps?q=Uttara+Sector+4+Dhaka&output=embed",
+        appointment_service_types=D.APPOINTMENT_SERVICE_TYPES,
+        appointment_modes=D.APPOINTMENT_MODES,
+        appointment_slots=D.APPOINTMENT_SLOTS,
+        appointment_lead_days=D.APPOINTMENT_LEAD_DAYS,
+        whatsapp_number="+8801700000000", whatsapp_enabled=True,
+        whatsapp_default_message="Hello Scholara, I would like to discuss studying abroad.",
+        facebook_page_url="https://www.facebook.com/scholara.bd", facebook_page_id="scholara.bd",
+        messenger_url="https://m.me/scholara.bd", facebook_page_plugin_enabled=True, messenger_enabled=True,
+        instagram_url="https://www.instagram.com/scholara.bd",
+        linkedin_url="https://www.linkedin.com/company/scholara",
+        youtube_url="https://www.youtube.com/@scholara",
+        ga4_measurement_id="G-XXXXXXXXXX", gtm_container_id="", google_ads_conversion_id="AW-XXXXXXXXX",
+        google_ads_conversion_label="abcDEFghiJKL", google_site_verification="",
+        meta_pixel_id="000000000000000", analytics_consent_required=True,
+        default_seo_title="Scholara | Study Abroad Consultancy in Uttara, Dhaka",
+        default_seo_description=("Search verified universities, programmes, scholarships, intakes and PhD supervisors. "
+                                 "Check your eligibility, estimate your real annual cost and generate a personalised "
+                                 "brochure - then talk to a counselor in Uttara or on WhatsApp."),
+        site_url=origin, organization_type="EducationalOrganization", founding_year=2016,
+        hero_rotation_seconds=30, hero_rotation_enabled=True, hero_time_scheduling_enabled=False,
+        story_rotation_seconds=12,
+    )
+    db.add(row)
+    return row
+
+
 
 def _seed_demo_users(db) -> None:
     """Development-only staff accounts.
@@ -200,39 +279,7 @@ def run(reset: bool = True) -> dict:
         wipe(db)
 
     # ------------------------------------------------------------------ settings
-    db.add(SiteSetting(
-        id=1, brand_name="Scholara", brand_short="Scholara",
-        tagline="Global Education Intelligence & Application Platform",
-        primary_color="#0f3d8a", accent_color="#f59e0b",
-        about_short=("Scholara is an Uttara-based international education consultancy that pairs licensed counselors "
-                     "with a verified university, programme, scholarship and faculty database, so Bangladeshi students "
-                     "can research a study option properly before they ever speak to anyone."),
-        office_address="House 12, Road 7, Sector 4, Uttara, Dhaka 1230, Bangladesh",
-        office_hours="Saturday - Thursday, 10:00 - 19:00 (Friday closed)",
-        phones=["+880 1700-000000", "+880 2-58900000"],
-        emails=["info@scholara.com.bd", "admissions@scholara.com.bd"],
-        map_embed_url="https://www.google.com/maps?q=Uttara+Sector+4+Dhaka&output=embed",
-        appointment_service_types=D.APPOINTMENT_SERVICE_TYPES,
-        appointment_modes=D.APPOINTMENT_MODES,
-        appointment_slots=D.APPOINTMENT_SLOTS,
-        appointment_lead_days=D.APPOINTMENT_LEAD_DAYS,
-        whatsapp_number="+8801700000000", whatsapp_enabled=True,
-        whatsapp_default_message="Hello Scholara, I would like to discuss studying abroad.",
-        facebook_page_url="https://www.facebook.com/scholara.bd", facebook_page_id="scholara.bd",
-        messenger_url="https://m.me/scholara.bd", facebook_page_plugin_enabled=True, messenger_enabled=True,
-        instagram_url="https://www.instagram.com/scholara.bd",
-        linkedin_url="https://www.linkedin.com/company/scholara",
-        youtube_url="https://www.youtube.com/@scholara",
-        ga4_measurement_id="G-XXXXXXXXXX", gtm_container_id="", google_ads_conversion_id="AW-XXXXXXXXX",
-        google_ads_conversion_label="abcDEFghiJKL", google_site_verification="",
-        meta_pixel_id="000000000000000", analytics_consent_required=True,
-        default_seo_title="Scholara | Study Abroad Consultancy in Uttara, Dhaka",
-        default_seo_description=("Search verified universities, programmes, scholarships, intakes and PhD supervisors. "
-                                 "Check your eligibility, estimate your real annual cost and generate a personalised "
-                                 "brochure - then talk to a counselor in Uttara or on WhatsApp."),
-        site_url="http://localhost:3000", organization_type="EducationalOrganization", founding_year=2016,
-        hero_rotation_seconds=30, hero_rotation_enabled=True, hero_time_scheduling_enabled=False,
-        story_rotation_seconds=12))
+    initialize_site_settings(db)
     db.commit()
 
     # ------------------------------------------------------------------ users

@@ -81,7 +81,12 @@ class SiteSetting(Base, TimestampMixin):
     default_seo_title: Mapped[Optional[str]] = mapped_column(String(255))
     default_seo_description: Mapped[Optional[str]] = mapped_column(Text)
     default_og_image: Mapped[Optional[str]] = mapped_column(String(600))
-    site_url: Mapped[str] = mapped_column(String(300), default="http://localhost:3000")
+    # No localhost default. This column used to default to http://localhost:3000, so a fresh
+    # deployment that never configured PUBLIC_SITE_URL seeded a localhost canonical URL and
+    # published it on every page (sitemap, canonical, Open Graph, JSON-LD) while still answering
+    # 200 everywhere. Empty now means "not configured"; the seed writes the validated
+    # PUBLIC_SITE_URL and an ADMIN can set it through PUT /settings.
+    site_url: Mapped[str] = mapped_column(String(300), default="")
     organization_type: Mapped[str] = mapped_column(String(80), default="EducationalOrganization")
     founding_year: Mapped[Optional[int]] = mapped_column(Integer)
     # --- Homepage rotation defaults (§6/§96) ---
