@@ -552,10 +552,40 @@ def check_redis_url(raw: str, label: str, required: bool = False,
     return _cached_probe(key, probe)
 
 
+def check_schema() -> Dict[str, Any]:
+    """Required application schema, as a readiness check.
+
+    Connectivity is not schema: a database that answers `SELECT 1` tells readiness nothing about
+    whether the release's tables and columns exist. That distinction is the whole point - it is
+    how a deployment whose migrations were never applied passed readiness and then 503'd the
+    sitemap. The answer is cached inside ``diagnostics`` for a minute, so a probe storm costs one
+    inspector round trip, and it never raises: a failed inspection is reported as not-ready.
+    """
+    started = time.monotonic()
+    try:
+        from app.core import diagnostics
+        from app.core.database import SessionLocal
+
+        with SessionLocal() as db:
+            drift = diagnostics.required_schema_drift(db)
+        ok = bool(drift["ok"])
+        error = None if ok else (drift["error"] or "SchemaDrift")
+    except Exception as exc:  # noqa: BLE001 - a readiness probe reports, it does not raise
+        ok, error = False, type(exc).__name__
+    return {
+        "ok": ok,
+        "required": True,
+        "latency_ms": round((time.monotonic() - started) * 1000, 2),
+        # A class name or the fixed code above; never a message, a name list or a URL.
+        "error": error,
+    }
+
+
 def readiness_report() -> Dict[str, Any]:
-    """Database + Redis + Celery-broker readiness, with production requirements enforced."""
+    """Database + cache + broker + required-schema readiness, production requirements enforced."""
     production = _is_production()
     database = check_database()
+    schema = check_schema()
     cache = check_redis_url(
         settings.redis_url, "cache",
         required=bool(_clean(settings.redis_url)) or production,
@@ -564,7 +594,7 @@ def readiness_report() -> Dict[str, Any]:
         settings.celery_broker_url, "celery_broker",
         required=bool(_clean(settings.celery_broker_url)) or production,
     )
-    ready = bool(database["ok"] and cache["ok"] and broker["ok"])
+    ready = bool(database["ok"] and cache["ok"] and broker["ok"] and schema["ok"])
     return {
         "status": "ready" if ready else "not_ready",
         "ready": ready,
@@ -573,5 +603,6 @@ def readiness_report() -> Dict[str, Any]:
             "database": database,
             "cache": cache,
             "celery_broker": broker,
+            "schema": schema,
         },
     }

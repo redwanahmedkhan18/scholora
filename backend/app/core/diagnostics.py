@@ -63,6 +63,115 @@ def schema_drift(db: Session) -> Dict[str, Any]:
     return result
 
 
+#: The tables and columns the application cannot serve without.
+#:
+#: Deliberately explicit rather than "every mapped column". The readiness probe is a public,
+#: unauthenticated endpoint hit by liveness probes, and a contract that mirrors the ORM
+#: automatically would turn every new nullable column into a readiness event - and a schema
+#: *widening* is not an outage. These are the objects the catalogue, portal, review and assistant
+#: paths actually query: on 2026-11-29 a production database that had never had the destination
+#: migration applied kept answering `ready: true` while `/api/v1/sitemap-data` returned 503,
+#: because readiness only asked whether the database answered, never what was in it.
+REQUIRED_SCHEMA: Dict[str, tuple[str, ...]] = {
+    # ---- catalogue the public site is built from -------------------------------
+    "countries": ("id", "slug", "name", "iso2", "iso_code", "kind", "parent_country_id",
+                  "is_study_destination", "status", "is_featured", "priority"),
+    "universities": ("id", "slug", "country_id", "region_id", "is_published"),
+    "programs": ("id", "slug", "university_id", "is_published", "confidence"),
+    "scholarships": ("id", "slug", "country_id", "is_published"),
+    "professors": ("id", "slug"),
+    "faculties": ("id", "slug"),
+    "services": ("id", "slug"),
+    "success_stories": ("id", "slug", "is_published"),
+    "events": ("id", "slug"),
+    "blog_posts": ("id", "slug", "is_published"),
+    "site_settings": ("id", "site_url"),
+    # ---- trust, review and erasure ---------------------------------------------
+    "data_verifications": ("id", "entity_type", "entity_id", "field_name", "status"),
+    "catalogue_changes": ("id", "entity_type", "entity_id", "field_name", "version"),
+    "pending_object_deletions": ("id",),
+    "appointments": ("id", "consent_contact"),
+    "event_registrations": ("id", "consent_contact"),
+    "knowledge_chunks": ("id", "provenance"),
+    # ---- assistant --------------------------------------------------------------
+    "assistant_sessions": ("id", "context_json"),
+    "assistant_conversations": ("id", "session_ref_id"),
+}
+
+#: How long a required-schema answer is trusted. The probe runs on every liveness request; an
+#: inspector round trip each time is waste, and the underlying facts change only when someone
+#: migrates the database. A stale answer can only outlive a repair by this long.
+REQUIRED_SCHEMA_TTL_SECONDS = 60.0
+
+_required_cache: Dict[str, Any] = {"expires_at": 0.0, "result": None}
+
+
+def reset_required_schema_cache() -> None:
+    """Forget the cached answer. Tests and the migration runbook use this."""
+    _required_cache["expires_at"] = 0.0
+    _required_cache["result"] = None
+
+
+def required_schema_drift(db: Session, *, use_cache: bool = True) -> Dict[str, Any]:
+    """Whether the objects in :data:`REQUIRED_SCHEMA` are present, cached briefly.
+
+    Four outcomes, and readiness treats the first two alike while telling them apart:
+
+    * everything present -> ``ok``;
+    * a required table or column is missing -> not ok, with the names;
+    * the database cannot be inspected -> not ok, with the exception *class* only;
+    * never raises: readiness must answer, not 500.
+
+    Only names are returned. No value, credential or connection string is read, and nothing
+    here writes to the database.
+    """
+    import time as _time
+
+    if use_cache:
+        cached = _required_cache["result"]
+        if cached is not None and _time.monotonic() < _required_cache["expires_at"]:
+            return dict(cached)
+
+    result: Dict[str, Any] = {
+        "ok": False,
+        "missing_tables": [],
+        "missing_columns": [],
+        "error": None,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        inspector = inspect(db.get_bind())
+        present = set(inspector.get_table_names())
+        for table, columns in REQUIRED_SCHEMA.items():
+            if table not in present:
+                result["missing_tables"].append(table)
+                continue
+            have = {c["name"] for c in inspector.get_columns(table)}
+            for column in columns:
+                if column not in have:
+                    result["missing_columns"].append(f"{table}.{column}")
+        result["ok"] = not (result["missing_tables"] or result["missing_columns"])
+    except SQLAlchemyError as exc:
+        result["error"] = type(exc).__name__
+    except Exception as exc:  # noqa: BLE001 - readiness must not 500 on a driver surprise
+        result["error"] = type(exc).__name__
+
+    if not result["ok"]:
+        log.warning(
+            "required schema is not present: %d table(s), %d column(s) missing%s. "
+            "Run `alembic upgrade head`; until then readiness reports not-ready.",
+            len(result["missing_tables"]), len(result["missing_columns"]),
+            (" - " + ", ".join((result["missing_tables"] + result["missing_columns"])[:12]))
+            if (result["missing_tables"] or result["missing_columns"]) else
+            (" (inspection failed: " + str(result["error"]) + ")"),
+        )
+
+    if use_cache:
+        _required_cache["result"] = dict(result)
+        _required_cache["expires_at"] = _time.monotonic() + REQUIRED_SCHEMA_TTL_SECONDS
+    return result
+
+
 def corpus_status(db: Session) -> Dict[str, Any]:
     """How much of the corpus can actually be quoted today."""
     status: Dict[str, Any] = {

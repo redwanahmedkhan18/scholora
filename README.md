@@ -397,12 +397,20 @@ redacted: credentials in a URL and the whole query string are stripped before pr
 **`/api/v1/sitemap-data` contract.** A JSON object whose keys are `countries`, `universities`,
 `programs`, `scholarships`, `faculty`, `faculties`, `services`, `success_stories`, `events`,
 `posts`, each a list of `{slug, updated}` (`universities` rows also carry `country`), ordered by
-slug so a rebuild is byte-stable. A database failure is `503` with `Retry-After`, never an
-empty `200`. `backend/tests/test_sitemap_and_cors.py` pins exactly this.
+slug so a rebuild is byte-stable. Rows that are unpublished, flagged `noindex`, or carry no
+usable slug are omitted, because a sitemap must only advertise routes that exist and may be
+indexed. A database failure is `503` with `Retry-After`, never an empty `200`; a schema mismatch
+(PostgreSQL `42703`) is a permanent `500` with no `Retry-After`, because retrying cannot fix it.
+`backend/tests/test_sitemap_and_cors.py` pins exactly this. The frontend builds its URL list in
+`frontend/config/sitemap.js` (pure, tested by `frontend/tests/sitemap.test.ts`): every URL on the
+canonical origin, no duplicates, and rows without a routable slug dropped.
 
 **Health endpoints.** `/api/health/live` touches nothing (use it as Render's health check, so a
 dependency blip cannot cause a restart loop); `/api/health/ready` reports whether the database,
-cache and broker answer, by name.
+cache and broker answer, plus a `schema` check that the tables and columns this release queries
+are actually present (`app/core/diagnostics.py: REQUIRED_SCHEMA`, cached for 60 s). A database that
+answers `SELECT 1` while missing `countries.iso_code` is `not_ready` - that is the 2026-11-29
+production failure this check exists to catch.
 
 **Verifying a production build locally.** Start the API, then:
 

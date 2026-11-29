@@ -190,13 +190,17 @@ def health():
 
 @app.get("/api/health/ready", tags=["system"])
 def readiness(response: Response):
-    """Readiness: required dependencies must answer, or this returns 503.
+    """Readiness: required dependencies and schema must be present, or this returns 503.
 
     This endpoint is unauthenticated and reachable from the internet, so it answers the question
     a load balancer asks - "can this instance serve traffic?" - and nothing else. The detailed
     report includes hostnames, ports, driver names and pooler flags, which is infrastructure
     reconnaissance for anyone who can reach the URL; operators get that detail from
     ``connectivity.readiness_report()`` / the CLI diagnostics, not from a public response.
+
+    The ``schema`` check is what separates "the database answers" from "the database is the one
+    this release needs": a deployment whose migrations were never applied answers `SELECT 1`
+    happily while the catalogue queries 503, so connectivity alone is not readiness.
     """
     report = connectivity.readiness_report()
     response.status_code = 200 if report["ready"] else 503

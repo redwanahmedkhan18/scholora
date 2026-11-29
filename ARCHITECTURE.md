@@ -550,9 +550,14 @@ Next.js `next dev`        Vercel: `npm run build` + ISR, proxying /api/* to the 
 Migrations are an explicit deployment step, never something an application or worker process runs
 on boot: `app.migrate` refuses to run against PostgreSQL or in production, and the documented
 topology runs `alembic upgrade head` as a pre-deploy job. The readiness endpoint (`/api/health/ready`)
-reports whether the database, cache and broker actually answer and returns the *names* of the failed
-dependencies only; liveness (`/api/health/live`) touches nothing, so a dependency blip cannot put
-Render into a restart loop.
+reports whether the database, cache and broker actually answer **and whether the schema this release
+queries is present** (`app/core/diagnostics.py: REQUIRED_SCHEMA`, an explicit table/column list
+inspected through the SQLAlchemy inspector and cached for 60 seconds). Connectivity alone is not
+readiness: an un-migrated database answers `SELECT 1` while `/api/v1/sitemap-data` 500s on
+`countries.iso_code`, which is exactly how a broken production deployment reported `ready: true`.
+It returns the *names* of the failed dependencies only, plus a fixed `SchemaDrift` code for the
+schema check - never SQL, credentials or column names; liveness (`/api/health/live`) touches
+nothing, so a dependency blip cannot put Render into a restart loop.
 
 **What this repository cannot tell you.** Service names, instance types, the deployed commit,
 whether a dedicated beat service exists and is a single instance, the worker's pool flag,

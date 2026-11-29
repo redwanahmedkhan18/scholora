@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 
-from app.models.content import BlogPost  # used by the drafts test
+from app.models.content import BlogPost, Service  # drafts test / blank-slug test
 from app.models.education import Country, Program, University
 from sqlalchemy.exc import OperationalError
 
@@ -112,6 +112,58 @@ class _EmptyResult:
 
     def all(self):
         return []
+
+
+# ------------------------------------------------- indexability of the published URLs
+def test_sitemap_omits_noindex_rows(client):
+    """`noindex` says "keep this out of search results"; the sitemap must not contradict it.
+
+    The flag is editable from the admin catalogue, so a row is set and restored here rather
+    than relying on the seed happening to contain one.
+    """
+    from app.core.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        country = db.query(Country).filter(Country.noindex.is_(False)).first()
+        assert country is not None, "seed data should publish at least one indexable country"
+        slug = country.slug
+        listed = {c["slug"] for c in client.get(f"{API_PREFIX}/sitemap-data").json()["countries"]}
+        assert slug in listed
+
+        country.noindex = True
+        db.commit()
+        try:
+            hidden = {c["slug"]
+                      for c in client.get(f"{API_PREFIX}/sitemap-data").json()["countries"]}
+            assert slug not in hidden, "a noindex country leaked into the sitemap"
+        finally:
+            country.noindex = False
+            db.commit()
+    finally:
+        db.close()
+
+
+def test_sitemap_skips_rows_without_a_usable_slug(client):
+    """A blank slug would publish `/study-destinations/` - a URL that points at nothing."""
+    from app.core.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        service = db.query(Service).first()
+        assert service is not None, "seed data should contain a service"
+        original = service.slug
+        service.slug = "   "
+        db.commit()
+        try:
+            slugs = {s["slug"] for s in client.get(f"{API_PREFIX}/sitemap-data").json()["services"]}
+            assert original not in slugs
+            assert all(s and s.strip() for s in slugs), "a blank slug reached the sitemap"
+        finally:
+            service.slug = original
+            db.commit()
+    finally:
+        db.close()
 
 
 # ---------------------------------------------------------- database unavailability

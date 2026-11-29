@@ -1,5 +1,6 @@
 import { revalidatePath, revalidateTag } from "next/cache";
 import { resolveApiBase } from "../../../../config/api-base";
+import { SITEMAP_CACHE_TAG } from "../../../../config/sitemap";
 
 /**
  * On-demand revalidation for content an administrator just changed.
@@ -19,7 +20,7 @@ const ALLOWED_ROLES = new Set([
   "ADMIN", "SENIOR_COUNSELOR", "DATA_MANAGER", "APPLICATION_OFFICER", "COUNSELOR",
 ]);
 
-const PATHS = ["/", "/contact"];
+const PATHS = ["/", "/contact", "/sitemap.xml"];
 
 export async function POST(request: Request) {
   const authorization = request.headers.get("authorization") ?? "";
@@ -58,6 +59,10 @@ export async function POST(request: Request) {
   // Next 16 requires a cache profile: "max" serves the cached copy while it refreshes, so a
   // burst of visitors after a save does not stampede the API.
   revalidateTag("site-settings", "max");
+  // The sitemap is regenerated hourly, so a newly published university or programme would
+  // otherwise take up to an hour to appear in it. Flushing the tag on a staff save makes the
+  // published sitemap follow the catalogue immediately, without disabling its cache.
+  revalidateTag(SITEMAP_CACHE_TAG, "max");
   for (const path of PATHS) revalidatePath(path);
 
   return Response.json({ revalidated: true, paths: PATHS, at: new Date().toISOString() });

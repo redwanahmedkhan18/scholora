@@ -7,7 +7,15 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import false, func, or_, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import (
+    DisconnectionError,
+    InterfaceError,
+    OperationalError,
+    SQLAlchemyError,
+)
+from sqlalchemy.exc import (
+    TimeoutError as SATimeoutError,
+)
 from sqlalchemy.orm import Session, selectinload
 
 from app.api import serializers as S
@@ -900,6 +908,26 @@ def global_search(q: str, limit: int = 8, db: Session = Depends(get_db)):
             "faculty": [S.professor(p) for p in profs]}
 
 
+def _sitemap_conditions(model, *extra):
+    """Filters every sitemap feed must apply, so one list cannot drift from the others.
+
+    A URL is only publishable when it is routable and indexable:
+
+    * a row with no slug (or a blank one) would become `/universities//` or
+      `/universities/undefined` - a 404 advertised to a crawler, so it is skipped;
+    * a row flagged `noindex` is deliberately excluded from search results, and listing it
+      in the sitemap would contradict that instruction;
+    * `is_published` (where the model has it) keeps drafts out.
+    """
+    conditions = [model.slug.isnot(None), func.length(func.trim(model.slug)) > 0, *extra]
+    noindex = getattr(model, "noindex", None)
+    if noindex is not None:
+        # NULL means "not asked for" on rows written before the flag existed; treat it as
+        # indexable, which is what the ORM default says.
+        conditions.append(or_(noindex.is_(False), noindex.is_(None)))
+    return conditions
+
+
 @router.get("/sitemap-data")
 def sitemap_data(db: Session = Depends(get_db)):
     """Feeds the Next.js sitemap generator (§71).
@@ -907,37 +935,48 @@ def sitemap_data(db: Session = Depends(get_db)):
     Ordered by slug so a rebuild produces byte-stable output and the sitemap does not
     churn. A dependency outage is reported as 503 (retryable) rather than a generic 500,
     and never as an empty sitemap: a build that cannot see the database must fail loudly,
-    not publish a site that claims to have no pages.
+    not publish a site that claims to have no pages. A schema mismatch (PostgreSQL 42703)
+    is reported as a permanent 500 instead, because no amount of retrying will fix it.
     """
     try:
         return {
             "countries": [{"slug": c.slug, "updated": S._dt(c.updated_at)}
-                          for c in db.execute(select(Country).order_by(Country.slug)).scalars().all()],
+                          for c in db.execute(select(Country).where(*_sitemap_conditions(Country))
+                                              .order_by(Country.slug)).scalars().all()],
             "universities": [{"slug": u.slug, "country": u.country.slug if u.country else None, "updated": S._dt(u.updated_at)}
                              for u in db.execute(select(University).options(selectinload(University.country))
-                                                 .where(University.is_published.is_(True))
+                                                 .where(*_sitemap_conditions(University,
+                                                                             University.is_published.is_(True)))
                                                  .order_by(University.slug)).scalars().unique().all()],
             "programs": [{"slug": p.slug, "updated": S._dt(p.updated_at)}
-                         for p in db.execute(select(Program).where(Program.is_published.is_(True))
+                         for p in db.execute(select(Program).where(*_sitemap_conditions(
+                                                 Program, Program.is_published.is_(True)))
                                              .order_by(Program.slug)).scalars().all()],
             "scholarships": [{"slug": s.slug, "updated": S._dt(s.updated_at)}
-                             for s in db.execute(select(Scholarship).where(Scholarship.is_published.is_(True))
+                             for s in db.execute(select(Scholarship).where(*_sitemap_conditions(
+                                                     Scholarship, Scholarship.is_published.is_(True)))
                                                  .order_by(Scholarship.slug)).scalars().all()],
             # "faculty" = professors (/faculty/{slug}); "faculties" = academic divisions
             # (/faculties/{slug}). The specification overloads the word; the routes do not.
             "faculty": [{"slug": p.slug, "updated": S._dt(p.updated_at)}
-                        for p in db.execute(select(Professor).order_by(Professor.slug)).scalars().all()],
+                        for p in db.execute(select(Professor).where(*_sitemap_conditions(Professor))
+                                            .order_by(Professor.slug)).scalars().all()],
             "faculties": [{"slug": f.slug, "updated": S._dt(f.updated_at)}
-                          for f in db.execute(select(Faculty).order_by(Faculty.slug)).scalars().all()],
+                          for f in db.execute(select(Faculty).where(*_sitemap_conditions(Faculty))
+                                              .order_by(Faculty.slug)).scalars().all()],
             "services": [{"slug": s.slug, "updated": S._dt(s.updated_at)}
-                         for s in db.execute(select(Service).order_by(Service.slug)).scalars().all()],
+                         for s in db.execute(select(Service).where(*_sitemap_conditions(Service))
+                                             .order_by(Service.slug)).scalars().all()],
             "success_stories": [{"slug": s.slug, "updated": S._dt(s.updated_at)}
-                                for s in db.execute(select(SuccessStory).where(SuccessStory.is_published.is_(True))
+                                for s in db.execute(select(SuccessStory).where(*_sitemap_conditions(
+                                                        SuccessStory, SuccessStory.is_published.is_(True)))
                                                    .order_by(SuccessStory.slug)).scalars().all()],
             "events": [{"slug": e.slug, "updated": S._dt(e.updated_at)}
-                       for e in db.execute(select(Event).order_by(Event.slug)).scalars().all()],
+                       for e in db.execute(select(Event).where(*_sitemap_conditions(Event))
+                                           .order_by(Event.slug)).scalars().all()],
             "posts": [{"slug": b.slug, "updated": S._dt(b.updated_at)}
-                      for b in db.execute(select(BlogPost).where(BlogPost.is_published.is_(True))
+                      for b in db.execute(select(BlogPost).where(*_sitemap_conditions(
+                                              BlogPost, BlogPost.is_published.is_(True)))
                                           .order_by(BlogPost.slug)).scalars().all()],
         }
     except SQLAlchemyError as exc:
@@ -946,5 +985,16 @@ def sitemap_data(db: Session = Depends(get_db)):
         # password or bound parameters. Previously only the class name was logged, so an
         # IPv6-only direct host, an auth failure and a missing table looked identical.
         log_database_error(log, "sitemap_data database failure", exc)
-        raise HTTPException(status_code=503, detail="Sitemap data temporarily unavailable",
-                            headers={"Retry-After": "30"}) from exc
+        # A schema or programming failure (PostgreSQL 42703 `UndefinedColumn`, a missing table)
+        # is *permanent*: retrying cannot fix it and the release simply does not match the
+        # database. Reporting it as "temporarily unavailable" with Retry-After told the build
+        # gate - and the operator - to wait for a fault that would never clear, and it is what
+        # made an un-migrated production database look like a slow one. Genuine dependency
+        # outages keep the retryable answer; both keep nothing but a class name in the log.
+        if isinstance(exc, (OperationalError, InterfaceError, SATimeoutError, DisconnectionError)):
+            raise HTTPException(status_code=503, detail="Sitemap data temporarily unavailable",
+                                headers={"Retry-After": "30"}) from exc
+        raise HTTPException(
+            status_code=500,
+            detail="Sitemap data unavailable: this release does not match the database schema",
+        ) from exc
