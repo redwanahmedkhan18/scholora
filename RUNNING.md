@@ -184,7 +184,7 @@ chmod +x scripts/*.sh      # the execute bit does not always survive a checkout
 ## 1.9 Tests and checks
 
 ```bash
-cd backend && python3 -m pytest           # 1,037 tests on SQLite (25 skipped: the live-service tests)
+cd backend && python3 -m pytest           # 1,330 tests on SQLite (58 skipped: the live-service tests)
 ./scripts/verify-new.sh                   # 63 data/API invariants
 ./scripts/smoke-test.sh                   # every public route
 python3 scripts/check-prerender.py        # 421 prerendered pages return success
@@ -206,12 +206,12 @@ cd backend && python3 -m pytest
 test look identical in a summary, so the job could "pass" while proving nothing. With it set, a
 missing URL is a usage error and any required test that skips fails the run.
 
-That four-variable profile is the strongest local check this repository has: **1,235 passed, zero
+That four-variable profile is the strongest local check this repository has: **1,330 passed, zero
 skipped**, the whole suite against a real PostgreSQL with a real Redis required. CI splits the same
 coverage across two jobs so it does not run it twice — `backend-postgres` runs the suite with only
-`SCHOLARA_REQUIRE_PG_TESTS=1` (1,226 passed, the 9 Redis tests skipped) plus the concurrency module
-explicitly, and `backend-redis` runs it with only `SCHOLARA_REQUIRE_REDIS_TESTS=1` (1,194 passed,
-the 41 PostgreSQL tests skipped) plus the live cache module explicitly. Each job fails if its own
+`SCHOLARA_REQUIRE_PG_TESTS=1` (1,321 passed, the 9 Redis tests skipped) plus the concurrency module
+explicitly, and `backend-redis` runs it with only `SCHOLARA_REQUIRE_REDIS_TESTS=1` (1,281 passed,
+the 49 PostgreSQL tests skipped) plus the live cache module explicitly. Each job fails if its own
 service's tests skip, so neither can pass by skipping the thing it exists to test. The workflow is
 `.github/workflows/ci.yml`, and `.github` is part of this branch — a green badge here is a run over
 the tree you are reading.

@@ -488,11 +488,11 @@ verifiability.
 | | count |
 |---|---:|
 | Tables | 51 |
-| API paths / operations | 131 / 140 |
+| API paths / operations | 132 / 141 |
 | Routers | 7 |
 | Alembic revisions | 17 |
-| Backend tests | 1,185 (SQLite, 50 skipped) / 1,235 (PostgreSQL with Redis required, none skipped) |
-| Frontend tests | 99 |
+| Backend tests | 1,330 collected, 1,272 passed (SQLite, 58 skipped) / 1,330 (PostgreSQL with Redis required, none skipped) |
+| Frontend tests | 144 |
 | Frontend source files | 93 |
 
 Content depends on which dataset is loaded, so it is not a property of the code:

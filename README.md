@@ -19,8 +19,8 @@ professor's email address.
 
 | Path | What it is |
 | --- | --- |
-| `backend/` | FastAPI + SQLAlchemy modular monolith. 50 application tables under Alembic (51 with `alembic_version`), seven routers, eligibility / costing / matching / rotation / brochure / retrieval / assistant / WhatsApp services, 1,185 tests on SQLite (50 skipped) and 1,235 on PostgreSQL with Redis required (nothing skipped). |
-| `frontend/` | Next.js 16.3 (App Router, React 19, TypeScript, Tailwind v4). Public site + admin control centre. 93 source files, 99 tests. |
+| `backend/` | FastAPI + SQLAlchemy modular monolith. 50 application tables under Alembic (51 with `alembic_version`), seven routers, eligibility / costing / matching / rotation / brochure / retrieval / assistant / WhatsApp services, 1,330 tests on SQLite (58 skipped) and 1,330 on PostgreSQL with Redis required (nothing skipped). |
+| `frontend/` | Next.js 16.3 (App Router, React 19, TypeScript, Tailwind v4). Public site + admin control centre. 93 source files, 144 tests. |
 | `docs/` | The written deliverables — requirements, data model, API reference, data-integrity policy, SEO/ads playbook, admin guide, deployment runbook, workstream records. **Local only: excluded from version control and never published.** |
 | `scripts/` | `stack.sh` (full PostgreSQL/Redis/Celery stack), `dev.sh` (zero-infrastructure SQLite run), `smoke-test.sh` (40 routes), `verify-new.sh` (63 live assertions). |
 
@@ -154,7 +154,7 @@ python -m app.seed              # populate data/scholara.db with the demo datase
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-API: `http://localhost:8000/api/v1` (131 paths / 140 operations) · OpenAPI:
+API: `http://localhost:8000/api/v1` (132 paths / 141 operations) · OpenAPI:
 `http://localhost:8000/api/openapi.json`
 
 #### The AI assistant (optional)
@@ -220,9 +220,9 @@ suites below on developer hardware. It is not published, not deployed and not op
 verified — `ARCHITECTURE.md` §12 lists what a repository cannot tell you about a hosted environment.
 
 ```bash
-cd backend && python -m pytest          # 1,185 tests on SQLite (50 skipped: see below)
+cd backend && python -m pytest          # 1,330 tests on SQLite (58 skipped: see below)
 cd backend && python -m ruff check . && python -m mypy app scripts
-cd frontend && npm test                 # 99 tests, node --test plus mounted jsdom lifecycle tests
+cd frontend && npm test                 # 144 tests, node --test plus mounted jsdom lifecycle tests
 cd frontend && npx tsc --noEmit         # type-check; `npm run build` needs a live API
 ```
 
@@ -235,7 +235,7 @@ export SCHOLARA_TEST_DATABASE_URL='postgresql+psycopg://user:pw@127.0.0.1:5432/d
 export SCHOLARA_PG_URL="$SCHOLARA_TEST_DATABASE_URL"     # the concurrency suite
 export SCHOLARA_REDIS_URL='redis://127.0.0.1:6379/0'     # the live cache suite
 export SCHOLARA_REQUIRE_PG_TESTS=1 SCHOLARA_REQUIRE_REDIS_TESTS=1   # a skip becomes a failure
-cd backend && python -m pytest          # 1,235 tests, nothing skipped
+cd backend && python -m pytest          # 1,330 tests, nothing skipped
 ```
 
 `SCHOLARA_REQUIRE_*` exists because a skipped test and a passing one look identical in a summary:
@@ -248,10 +248,10 @@ with the switch set, a missing URL is a usage error and any required test that s
 
 | Job | What it proves |
 | --- | --- |
-| `backend-sqlite` | `ruff check .`, `mypy app scripts`, and the whole suite on the zero-setup engine — 1,185 passed, 50 skipped (the 41 PostgreSQL and 9 Redis tests), every skip named in the log and any other skip a failure |
-| `backend-postgres` | a real PostgreSQL 16 + pgvector service and **two databases**: the migration database starts empty, has exactly one head (asserted to be `b4c5d6e7f8a9`), all seven recovered revisions are checked to still be in the chain, `upgrade head` builds the schema, pgvector and `knowledge_chunks.embedding_vec` are checked, the recovered tables, columns and unique indexes are asserted by name, exactly one `alembic_version` row, `downgrade a7b8c9d0e1f2` → `upgrade head` round-trips, and the app answers `/api/health/live` and `/api/health/ready` with PostgreSQL as its database; then the whole suite runs against the second database with `SCHOLARA_REQUIRE_PG_TESTS=1` (1,226 passed, only the 9 Redis tests skipped), and `tests/test_pg_concurrency.py` is additionally run on its own with a collected-count guard so a suite that is not discovered cannot pass |
-| `backend-redis` | a real Redis 7 service: the `Cache` facade is proven Redis-backed and shared between two clients (set/get, `incr_with_ttl`, JSON round-trip, `invalidate_prefix`) rather than silently in-process, then the whole suite runs with `SCHOLARA_REQUIRE_REDIS_TESTS=1` (1,194 passed, only the 41 PostgreSQL tests skipped) and `tests/test_redis_live.py` is additionally run on its own with the same collected-count guard |
-| `frontend` | `npm ci`, `npx tsc --noEmit`, and `npm test` — 99 tests, with the TAP pass/fail/skip counts asserted rather than trusting the exit code |
+| `backend-sqlite` | `ruff check .`, `mypy app scripts`, and the whole suite on the zero-setup engine — 1,272 passed, 58 skipped (the 49 PostgreSQL and 9 Redis tests), every skip named in the log and any other skip a failure |
+| `backend-postgres` | a real PostgreSQL 16 + pgvector service and **two databases**: the migration database starts empty, has exactly one head (asserted to be `b4c5d6e7f8a9`), all seven recovered revisions are checked to still be in the chain, `upgrade head` builds the schema, pgvector and `knowledge_chunks.embedding_vec` are checked, the recovered tables, columns and unique indexes are asserted by name, exactly one `alembic_version` row, `downgrade a7b8c9d0e1f2` → `upgrade head` round-trips, and the app answers `/api/health/live` and `/api/health/ready` with PostgreSQL as its database; then the whole suite runs against the second database with `SCHOLARA_REQUIRE_PG_TESTS=1` (1,321 passed, only the 9 Redis tests skipped), and `tests/test_pg_concurrency.py` is additionally run on its own with a collected-count guard so a suite that is not discovered cannot pass |
+| `backend-redis` | a real Redis 7 service: the `Cache` facade is proven Redis-backed and shared between two clients (set/get, `incr_with_ttl`, JSON round-trip, `invalidate_prefix`) rather than silently in-process, then the whole suite runs with `SCHOLARA_REQUIRE_REDIS_TESTS=1` (1,281 passed, only the 49 PostgreSQL tests skipped) and `tests/test_redis_live.py` is additionally run on its own with the same collected-count guard |
+| `frontend` | `npm ci`, `npx tsc --noEmit`, and `npm test` — 144 tests, with the TAP pass/fail/skip counts asserted rather than trusting the exit code |
 | `repository-policy` | `scripts/policy-check.py` on the tree, the index, the ignore rules and every commit of the change, plus two mutation tests: the guard must fail when a prohibited path is introduced, and the pytest gate must fail on a foreign skip or an empty run |
 
 Three boundaries are deliberate. The backend suite is run **twice**, once on SQLite and once on
@@ -260,9 +260,9 @@ the only one that exercises row locks, `SKIP LOCKED`, JSONB comparison and real 
 re-evaluation. The PostgreSQL and Redis jobs do not both start both services: each runs the tests
 that need its own service and allows the *other* service's tests to skip, and each service's tests
 therefore run under a hard no-skip guard in exactly one job. The combination that produced
-**1,235 passed, zero skipped** — the whole suite against PostgreSQL with Redis also required — is a
+**1,330 passed, zero skipped** — the whole suite against PostgreSQL with Redis also required — is a
 single local command (`RUNNING.md` §1.9); the split above reaches the same coverage without
-executing the same 1,235 tests twice.
+executing the same 1,330 tests twice.
 
 The counts above are the local profiles for the current branch, re-run on SQLite, on PostgreSQL 16
 with pgvector and Redis 7 (both required, nothing skipped), and on the frontend. The hosted workflow
