@@ -24,6 +24,16 @@ const nextConfig: NextConfig = {
     cpus: Number(process.env.NEXT_BUILD_WORKERS ?? 1),
     workerThreads: false,
   },
+  // Next aborts a page that takes more than 60 s to prerender and retries it three times before
+  // failing the build. That default is too tight for this backend: `/api/v1/homepage` answers in
+  // ~78 s and a cold collection page in ~86 s on the free Render instance (measured), because a
+  // catalogue request costs ~37 SQL round trips against a remote pooled database. The 60 s default
+  // therefore failed the build on `/` even with the API healthy - a slow page, not a broken one.
+  // The budget here must stay above the client's per-attempt timeout in `src/lib/api.ts`
+  // (`API_FETCH_TIMEOUT_MS`, default 120 s), otherwise Next kills a page whose requests are still
+  // legitimately in flight. Overriding it downward is how a real data failure gets hidden, so it
+  // is only ever read from the environment.
+  staticPageGenerationTimeout: Number(process.env.NEXT_STATIC_PAGE_TIMEOUT ?? 180),
   async rewrites() {
     return [{ source: "/api/:path*", destination: `${BACKEND}/api/:path*` }];
   },

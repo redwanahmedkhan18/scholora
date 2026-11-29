@@ -9,6 +9,8 @@
  * instead of quietly fetching the build container's own port and publishing empty pages.
  */
 import { isServer, resolveApiBase, resolvePublishedOrigin, resolveSiteUrl } from "../../config/api-base";
+import { createLimiter, fetchWithRetry } from "../../config/resilience";
+import { cache } from "react";
 
 const BASE = resolveApiBase();
 
@@ -46,43 +48,129 @@ function backendUrl(path: string): string {
  * on an error that is purely a cold start - and the fail-loud rule below correctly refuses
  * to treat it as "no data", so the whole deploy would be rejected for the wrong reason.
  *
- * Only transport failures and gateway statuses are retried, twice, with a short backoff.
- * A genuine 4xx/5xx answer from the application is never retried, because repeating it
- * cannot help and would triple the build time on a real outage.
+ * The production build of 2026-11-29 failed for the opposite reason: it was not too impatient
+ * but too *concurrent*. `/faculties/{slug}` costs ~37 SQL round trips against a remote pooled
+ * database, so one page takes ~8 s warm and up to ~80 s cold; a prerender burst made the
+ * gateway answer 502/503 after ~32 s. Twelve concurrent requests reproduced it (three 503s at
+ * 32.8 s), while the same request alone returns 200.
+ *
+ * So the client now bounds what it asks for (`createLimiter`), bounds how long it waits for
+ * any one attempt (`timeoutMs`), and waits longer than one gateway drain cycle between
+ * attempts, with jitter so parallel render passes do not retry in lockstep. All of that lives
+ * in `config/resilience.js` and is tested by `tests/api-resilience.test.ts` with a fake fetch
+ * and a fake clock.
+ *
+ * The per-attempt timeout has a measured floor: `/api/v1/homepage` answers in ~78 s and a cold
+ * `/faculties/{slug}` in ~86 s on the free instance, so a 60 s timeout aborts work the platform
+ * would have delivered (it failed a build exactly that way). The default is therefore 120 s, and
+ * `next.config.ts` raises Next's own per-page prerender budget past it.
  */
-const RETRY_STATUSES = new Set([502, 503, 504]);
-const RETRY_DELAYS_MS = [1_500, 4_000];
+function envInt(name: string, fallback: number): number {
+  const raw = Number(process.env[name]);
+  return Number.isFinite(raw) && raw > 0 ? raw : fallback;
+}
+
+function envDelays(name: string, fallback: readonly number[]): number[] {
+  const raw = (process.env[name] ?? "").trim();
+  if (!raw) return [...fallback];
+  const parsed = raw.split(",").map((part) => Number(part.trim())).filter((n) => Number.isFinite(n) && n >= 0);
+  return parsed.length ? parsed : [...fallback];
+}
+
+/** In-flight cap, shared by every server-side request in this process. */
+const limitApiRequest = createLimiter(envInt("API_MAX_CONCURRENCY", 3));
+const API_TIMEOUT_MS = envInt("API_FETCH_TIMEOUT_MS", 120_000);
+const API_RETRY_DELAYS_MS = envDelays("API_RETRY_DELAYS_MS", [2_000, 8_000]);
 
 async function fetchWithColdStartRetry(
   url: string,
   init: RequestInit,
+  label: string,
 ): Promise<Response> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
-    try {
-      const res = await fetch(url, init);
-      if (!RETRY_STATUSES.has(res.status) || attempt === RETRY_DELAYS_MS.length) return res;
-    } catch (cause) {
-      lastError = cause;
-      if (attempt === RETRY_DELAYS_MS.length) break;
-    }
-    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
-  }
-  throw lastError instanceof Error
-    ? lastError
-    : new Error("The API did not respond after retries");
+  // The limiter wraps the whole attempt sequence, not each attempt: one slow endpoint must not
+  // hold several slots while it retries.
+  return limitApiRequest(() =>
+    fetchWithRetry({
+      url,
+      init,
+      timeoutMs: API_TIMEOUT_MS,
+      delaysMs: API_RETRY_DELAYS_MS,
+      onRetry: ({ attempt, reason, delayMs }) => {
+        // Visible in the Vercel build log, bounded to one line per retry: pressure on the
+        // backend must be observable rather than silently absorbed.
+        console.warn(
+          `[api] ${label} attempt ${attempt + 1} failed (${reason}); retrying in ${delayMs}ms`,
+        );
+      },
+    }),
+  );
 }
+
+/**
+ * One catalogue read, shared by everything that needs it in the same render.
+ *
+ * A detail page calls the API twice: once in `generateMetadata` and once in the page body. React's
+ * per-render `cache()` collapses those into a single read. Measured honestly: during the build,
+ * Next's own Data Cache already returned the second call from cache (224 API requests with and
+ * without this wrapper), so this does not reduce HTTP load *today* - what it removes is the
+ * duplicate JSON parse, and it keeps the two calls one decision if their cache options ever
+ * diverge (a different `revalidate` gives a different fetch cache key, which would put the
+ * request back on the wire). Outside a render (route handlers, scripts) `cache()` is a
+ * pass-through.
+ *
+ * Returns `{ missing: true }` only for a *clean* JSON 404, so the 404-vs-outage distinction stays
+ * with the callers that need it.
+ */
+const loadApiJson = cache(
+  async (path: string, revalidate: number, tagsKey: string): Promise<{ missing: boolean; body?: unknown }> => {
+    const tags = tagsKey ? tagsKey.split(",") : undefined;
+    const headers: Record<string, string> = { Accept: "application/json" };
+    // Server-side only: exempts first-party rendering from the public rate limit. `window`
+    // is undefined during SSR/SSG; in the browser this header is never attached.
+    if (isServer() && process.env.INTERNAL_API_TOKEN) {
+      headers["X-Internal-Token"] = process.env.INTERNAL_API_TOKEN;
+    }
+
+    let res: Response;
+    try {
+      res = await fetchWithColdStartRetry(
+        backendUrl(path),
+        { next: { revalidate, ...(tags ? { tags } : {}) }, headers },
+        path,
+      );
+    } catch (cause) {
+      throw new Error(`Cannot reach the API for ${path}`, { cause });
+    }
+
+    if (res.status === 404) {
+      // Only a *clean* 404 counts as "does not exist". The FastAPI app answers JSON
+      // (`{"detail":"Not Found"}`); a hosting edge in front of a sleeping or suspended
+      // instance answers plain text. Treating the second as a missing resource would freeze
+      // a permanent not-found page for content that exists, so it is raised instead.
+      const type = res.headers.get("content-type") ?? "";
+      if (type.includes("application/json")) return { missing: true };
+      throw new Error(
+        `The API host answered ${res.status} without a JSON body for ${path}. ` +
+          `That is an edge/proxy response, not a "not found" from the API itself, so it is ` +
+          `treated as an outage rather than as missing content.`,
+      );
+    }
+    if (!res.ok) {
+      throw new Error(
+        `API returned ${res.status} for ${path}` +
+          (res.status === 429 ? " - rate limited; set INTERNAL_API_TOKEN for builds" : ""),
+      );
+    }
+    return { missing: false, body: await res.json() };
+  },
+);
 
 export async function api<T = Dict>(path: string, revalidate = 60, tags?: string[]): Promise<T> {
-  const res = await fetchWithColdStartRetry(backendUrl(path), {
-    next: { revalidate, ...(tags ? { tags } : {}) },
-    headers: { Accept: "application/json" },
-  });
-  if (!res.ok) throw new Error(`API ${path} -> ${res.status}`);
-  return (await res.json()) as T;
+  const result = await loadApiJson(path, revalidate, tags?.join(",") ?? "");
+  if (result.missing) throw new Error(`API ${path} -> 404`);
+  return result.body as T;
 }
 
-/** Returns null on 404 instead of throwing, for notFound() handling. */
 /**
  * Fetch a resource, returning null ONLY when the API says it genuinely does not exist.
  *
@@ -93,41 +181,8 @@ export async function api<T = Dict>(path: string, revalidate = 60, tags?: string
  * not a clean 404 therefore throws, so the build fails loudly instead of lying quietly.
  */
 export async function apiOrNull<T = Dict>(path: string, revalidate = 60, tags?: string[]): Promise<T | null> {
-  const url = backendUrl(path);
-  const headers: Record<string, string> = { Accept: "application/json" };
-  // Server-side only: exempts first-party rendering from the public rate limit. `window`
-  // is undefined during SSR/SSG; in the browser this header is never attached.
-  if (isServer() && process.env.INTERNAL_API_TOKEN) {
-    headers["X-Internal-Token"] = process.env.INTERNAL_API_TOKEN;
-  }
-
-  let res: Response;
-  try {
-    res = await fetchWithColdStartRetry(url, { next: { revalidate, ...(tags ? { tags } : {}) }, headers });
-  } catch (cause) {
-    throw new Error(`Cannot reach the API for ${path}`, { cause });
-  }
-
-  if (res.status === 404) {
-    // Only a *clean* 404 counts as "does not exist". The FastAPI app answers JSON
-    // (`{"detail":"Not Found"}`); a hosting edge in front of a sleeping or suspended
-    // instance answers plain text. Treating the second as a missing resource would freeze
-    // a permanent not-found page for content that exists, so it is raised instead.
-    const type = res.headers.get("content-type") ?? "";
-    if (type.includes("application/json")) return null;
-    throw new Error(
-      `The API host answered ${res.status} without a JSON body for ${path}. ` +
-        `That is an edge/proxy response, not a "not found" from the API itself, so it is ` +
-        `treated as an outage rather than as missing content.`,
-    );
-  }
-  if (!res.ok) {
-    throw new Error(
-      `API returned ${res.status} for ${path}` +
-        (res.status === 429 ? " - rate limited; set INTERNAL_API_TOKEN for builds" : ""),
-    );
-  }
-  return (await res.json()) as T;
+  const result = await loadApiJson(path, revalidate, tags?.join(",") ?? "");
+  return result.missing ? null : (result.body as T);
 }
 
 /**
