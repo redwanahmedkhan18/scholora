@@ -196,9 +196,14 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
         raise HTTPException(423, "Account temporarily locked. Try again shortly.")
 
     # A password published in the repository (in the seed data and, until now, on the login
-    # screen) is not a credential. In production it is refused outright instead of quietly
-    # opening the back office; the operator rotates it with `python -m app.mgmt_admin`.
-    if settings.is_production and body.password in settings.published_password_list:
+    # screen) is not a credential. It is refused everywhere except an environment explicitly listed
+    # as demo-safe (development/test/local), so a deployment that mis-sets ENVIRONMENT - staging,
+    # a review app, a forgotten ENVIRONMENT=production - still cannot be entered with a public
+    # secret. The operator rotates it with `python -m app.mgmt_admin --set-password`.
+    from app.core import reviewer as reviewer_security
+
+    if (not reviewer_security.environment_is_demo_safe()
+            and body.password in settings.published_password_list):
         db.add(AuditLog(actor_id=user.id, actor_email=user.email, action="LOGIN_REFUSED_DEFAULT_PASSWORD",
                         entity_type="users", entity_id=user.id))
         db.commit()
@@ -682,6 +687,88 @@ def _audit_read(db: Session, user: User, resource: str, operation: str, *,
         ) from None
 
 
+def _assert_credential_authority(user: User, target: Optional[User] = None) -> None:
+    """Setting a password through the generic form is an account-security action (Campaign 26).
+
+    Measured defect: ``PUT /admin/users/{id}`` accepted a ``password`` from *any* staff session, so
+    a COUNSELOR could replace an administrator's credential - and then sign in with it (an enrolled
+    authenticator of the victim's, a locked account and the review gate were all that stood in the
+    way, and none of them belongs to the caller). A password is either changed by the account holder
+    or set by an operator who is already trusted with every account.
+
+    So: ADMIN only, on this form, and the change is audited against the actor. The supported
+    operator path stays ``python -m app.mgmt_admin --set-password``, which runs with database access
+    and leaves a CLI audit entry.
+    """
+    if getattr(user, "role", None) != "ADMIN":
+        raise HTTPException(
+            403,
+            "only an administrator can set a password on this form; an operator rotates a "
+            "credential with `python -m app.mgmt_admin --set-password`",
+        )
+    if target is not None and target.id == user.id:
+        raise HTTPException(
+            400,
+            "change your own password with `python -m app.mgmt_admin --set-password`, so the "
+            "current credential is proved in a session that is not the one being changed",
+        )
+
+
+#: Account columns that decide what an account may *do* rather than what it contains.
+ACCOUNT_AUTHORITY_COLUMNS = frozenset({"role", "is_active", "password", "password_hash"})
+
+#: Account-security columns that only the security endpoints (and the CLI) may write.
+#:
+#: Measured defect (Campaign 26, WT2): ``PUT /admin/users/{id}`` accepted ``{"mfa_secret": "..."}``.
+#: A second factor an account writes for itself, without ever proving a code from it, is not a second
+#: factor - and writing one onto *another* account is a way to lock a reviewer out or to plant a
+#: device the attacker controls. Enrolment has its own endpoints, which require a live code
+#: (`/auth/mfa/enrol` then `/auth/mfa/enrol/confirm`); rotation has the CLI.
+ACCOUNT_SECURITY_COLUMNS = frozenset({
+    "mfa_secret", "mfa_confirmed_at", "mfa_recovery_codes", "mfa_last_used_step",
+    "failed_login_count", "locked_until", "password_hash",
+})
+
+
+def _blocked_columns(resource: str) -> frozenset:
+    """Columns the generic CRUD form may not set for this resource."""
+    blocked = set(TRUST_COLUMNS) | set(REVIEW_STATE_COLUMNS.get(resource, frozenset()))
+    if resource == "users":
+        blocked |= ACCOUNT_SECURITY_COLUMNS
+    return frozenset(blocked)
+
+
+def _assert_account_authority(resource: str, payload: Dict[str, Any], user: User,
+                              target: Optional[User] = None) -> None:
+    """Changing an account's powers is an administrator action (Campaign 26).
+
+    Measured defect: ``PUT /admin/users/{id}`` accepted ``{"role": "ADMIN"}`` from the account itself,
+    so a COUNSELOR could promote their own session to ADMIN - and ``POST /admin/users`` let them create
+    an ADMIN outright. Both are privilege escalation through a data-entry form, and neither needs the
+    victim's cooperation.
+
+    The rule: rank is decided by an administrator about somebody else. An account may not raise or
+    remove its own role or deactivate itself, and a non-administrator may not touch these columns at
+    all. Everything else about a user row (name, phone, avatar) stays ordinary staff data entry.
+    """
+    if resource != "users":
+        return
+    touched = {field for field in payload if field in ACCOUNT_AUTHORITY_COLUMNS}
+    if not touched:
+        return
+    if getattr(user, "role", None) != "ADMIN":
+        raise HTTPException(
+            403,
+            "only an administrator can change an account's role, activity or credential: "
+            + ", ".join(sorted(touched)),
+        )
+    if target is not None and target.id == user.id:
+        raise HTTPException(
+            400,
+            "an account cannot change its own role or activity; another administrator must do it",
+        )
+
+
 def _assert_trust_authority(resource: str, user: User) -> None:
     """Writing the verification register is a review action, not data entry."""
     if resource not in REVIEW_STATE_COLUMNS:
@@ -910,13 +997,15 @@ def create_row(resource: str, payload: Dict[str, Any], db: Session = Depends(get
     model, slug_field, _ = _model(resource)
     _assert_trust_authority(resource, user)
     _reject_unrepresentable(payload, model)
-    blocked = TRUST_COLUMNS | REVIEW_STATE_COLUMNS.get(resource, frozenset())
+    blocked = _blocked_columns(resource)
     data = {k: v for k, v in payload.items()
             if hasattr(model, k) and k != "id" and k not in blocked}
     if slug_field and not data.get("slug") and data.get(slug_field):
         data["slug"] = slugify(str(data[slug_field]))
+    _assert_account_authority(resource, payload, user)
     if model is User and payload.get("password"):
         from app.core.security import hash_password
+        _assert_credential_authority(user)
         data.pop("password", None)
         data["password_hash"] = hash_password(_checked_password(payload["password"]))
     row = model(**data)
@@ -949,12 +1038,20 @@ def update_row(resource: str, row_id: int, payload: Dict[str, Any], db: Session 
     row = db.get(model, row_id)
     if not row:
         raise HTTPException(404, "Not found")
+    _assert_account_authority(resource, payload, user, target=row)
     if model is User and payload.get("password"):
         from app.core.security import hash_password
+        _assert_credential_authority(user, row)
         row.password_hash = hash_password(_checked_password(payload.pop("password")))
+        # A credential change is security-relevant on its own, so it is recorded even when the rest
+        # of the payload changes nothing and the generic UPDATE entry is not written.
+        db.add(AuditLog(actor_id=user.id, actor_email=user.email,
+                        action="USER_PASSWORD_SET_BY_FORM", entity_type="users",
+                        entity_id=row.id, detail={"target_email": row.email,
+                                                  "target_role": row.role}))
     _assert_trust_authority(resource, user)
     _assert_review_writable(resource)
-    blocked = TRUST_COLUMNS | REVIEW_STATE_COLUMNS.get(resource, frozenset())
+    blocked = _blocked_columns(resource)
     refused = _refused_trust_writes(row, payload, blocked)
     if refused:
         raise HTTPException(

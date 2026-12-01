@@ -199,50 +199,49 @@ def get_vocabularies():
 
 # ----------------------------------------------------------------- homepage
 def _country_counts(db: Session) -> Dict[int, Dict[str, int]]:
-    """Record tallies per destination row.
+    """Record tallies per destination row, counting each institution exactly once.
 
-    A region is counted on its own (universities carry ``region_id``) and its totals are added
-    to the parent country, so "United Kingdom" never appears to have lost its Scottish rows. A
-    destination with no records reports zero rather than being hidden.
+    A region is a *part of* its country, so the country's total already contains the region's
+    institutions (they carry ``country_id = parent``). The previous version added the region's totals
+    to the parent on top, which reported the United Kingdom as having five institutions while its
+    list returned four - the same Scottish record counted twice. Both are now computed as sets of
+    distinct ids, so the number on a card always equals the number of rows behind it.
     """
-    uni = dict(db.execute(select(University.country_id, func.count(University.id))
-                          .group_by(University.country_id)).all())
-    prog = dict(db.execute(select(University.country_id, func.count(Program.id))
-                           .join(Program, Program.university_id == University.id)
-                           .group_by(University.country_id)).all())
+    uni_rows = db.execute(select(University.id, University.country_id, University.region_id)).all()
+    prog_rows = db.execute(
+        select(Program.id, University.country_id, University.region_id)
+        .join(University, Program.university_id == University.id)).all()
     regions = dict(db.execute(select(Country.id, Country.parent_country_id)
                               .where(Country.parent_country_id.is_not(None))).all())
-    in_region_uni = dict(db.execute(select(University.region_id, func.count(University.id))
-                                    .where(University.region_id.is_not(None))
-                                    .group_by(University.region_id)).all())
-    in_region_prog = dict(db.execute(select(University.region_id, func.count(Program.id))
-                                     .join(Program, Program.university_id == University.id)
-                                     .where(University.region_id.is_not(None))
-                                     .group_by(University.region_id)).all())
+    members: Dict[int, set[int]] = {}
     for region_id, parent_id in regions.items():
-        if parent_id is None:
-            continue
-        uni[region_id] = in_region_uni.get(region_id, 0)
-        prog[region_id] = in_region_prog.get(region_id, 0)
-        uni[parent_id] = uni.get(parent_id, 0) + uni[region_id]
-        prog[parent_id] = prog.get(parent_id, 0) + prog[region_id]
+        if parent_id is not None:
+            members.setdefault(parent_id, set()).add(region_id)
+
+    def scope(country_id: int) -> set[int] | None:
+        if country_id in regions:                      # the row *is* a region
+            return {country_id}
+        return members.get(country_id)
+
+    def universities_in(country_id: int) -> int:
+        regions_here = scope(country_id) or set()
+        return len({uid for uid, cid, rid in uni_rows
+                    if cid == country_id or (rid is not None and rid in regions_here)})
+
+    def programs_in(country_id: int) -> int:
+        regions_here = scope(country_id) or set()
+        return len({pid for pid, cid, rid in prog_rows
+                    if cid == country_id or (rid is not None and rid in regions_here)})
+
     schol = dict(db.execute(select(Scholarship.country_id, func.count(Scholarship.id))
                             .group_by(Scholarship.country_id)).all())
     story = dict(db.execute(select(SuccessStory.country_id, func.count(SuccessStory.id))
                             .where(SuccessStory.is_published.is_(True))
                             .group_by(SuccessStory.country_id)).all())
     out: Dict[int, Dict[str, int]] = {}
-    for cid in set(list(uni) + list(prog) + list(schol) + list(story)) | set(regions):
-        if cid is None:
-            continue
-        out[cid] = {"universities": uni.get(cid, 0), "programs": prog.get(cid, 0),
+    for cid in set(db.execute(select(Country.id)).scalars()):
+        out[cid] = {"universities": universities_in(cid), "programs": programs_in(cid),
                     "scholarships": schol.get(cid, 0), "success_stories": story.get(cid, 0)}
-    # A destination with no records still reports zero counts. A missing key would let the UI
-    # render "no data" as if the country were not supported; the approved record exists, and
-    # its empty coverage is a fact to show, not a gap to hide.
-    for cid in db.execute(select(Country.id)).scalars():
-        out.setdefault(cid, {"universities": 0, "programs": 0,
-                             "scholarships": 0, "success_stories": 0})
     return out
 
 
@@ -412,7 +411,12 @@ def list_universities(q: Optional[str] = None, country: Optional[str] = None, ci
     stmt = select(University).options(selectinload(University.country), selectinload(University.rankings)) \
         .where(University.is_published.is_(True))
     if q:
-        stmt = stmt.where(or_(University.name.ilike(f"%{q}%"), University.city.ilike(f"%{q}%")))
+        # A former name is a real way to search: students still type "Tokyo Institute of Technology"
+        # and "Ryerson". Matching the alias table keeps one institution per campus (Campaign 24).
+        from app.services import institutions as institutions_service
+
+        stmt = stmt.where(or_(University.name.ilike(f"%{q}%"), University.city.ilike(f"%{q}%"),
+                              institutions_service.alias_clause(q)))
     if country:
         # Country-wide includes its regions (Scotland stays in a United Kingdom list); a region
         # excludes the rest of the country. Resolved through the same catalogue as the assistant.

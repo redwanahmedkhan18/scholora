@@ -568,6 +568,52 @@ python -m app.mgmt_admin --reset-mfa you@example.org     # lost phone + lost rec
 python -m app.mgmt_admin --set-password you@example.org  # rotate a password
 ```
 
+#### Provisioning a real reviewer (separate from the seeded demo account)
+
+The seeded `data@scholara.com.bd` is a demonstration account: its password is published and it has
+no authenticator, so the review gate refuses it for any decision
+(`PUBLISHED_CREDENTIAL` / `MFA_NOT_ENROLLED`). Provision a real reviewer instead — an owner action,
+performed on the server, never through a public endpoint:
+
+```bash
+# 1. Show the live database target and its non-secret fingerprint (no URL, no password).
+python -m app.mgmt_admin --show-target
+
+# 2. Create the reviewer. A REMOTE (production) write requires the exact fingerprint; the password
+#    is typed at an interactive prompt, never on the command line and never in shell history.
+python -m app.mgmt_admin --create-reviewer reviewer@your-domain --expect-target <fingerprint>
+# or promote an existing real account:
+python -m app.mgmt_admin --set-role existing@your-domain --role DATA_MANAGER --expect-target <fingerprint>
+
+python -m app.mgmt_admin --list                                   # roles and MFA state, no secrets
+```
+
+`--show-target` reads the server's own `current_database()`/address/user (or the SQLite file) and
+prints a 12-hex fingerprint. That fingerprint is the confirmation: `--expect-target` must match the
+live connection or the command writes nothing. A local development database may be written without
+the flag, but if a production fingerprint is supplied against a local database it is refused — so
+"the URL looked right" cannot silently write to the wrong database. Never type a password in the
+command or a `printf` pipe; let the prompt read it.
+
+The CLI refuses a published password, does not enrol MFA, and does not create a session. The
+reviewer then signs in and enrols their own authenticator; until that factor exists the gate keeps
+refusing and the queue shows the exact reason. See `campaign29-owner-account-and-mfa-instructions.md`
+for the full, secret-free procedure.
+
+#### A review session
+
+1. The reviewer signs in and completes the TOTP challenge.
+2. Admin → *Verification queue* shows each claim with its institution, destination, scope
+   (institution / admissions / programme / eligibility), evidence value, source URL and type,
+   timestamps, and the record's derived state. A readiness banner says whether this account may
+   decide and, if not, exactly what is missing.
+3. Choosing an action only **arms** it. Nothing is written until the reviewer confirms in the second
+   step, which restates what the action does. The reviewer's identity, reason and time are recorded
+   in `audit_logs`; the panel never presents a recommendation as a decision.
+4. Approving a field does not verify the institution, the admissions route or Bangladesh
+   eligibility: those are separate derived states, and eligibility is only ever shown from an
+   approved, nationality-scoped claim.
+
 ### Changing contact details and MFA in production
 
 **Contact channels.** Admin → Settings → *Public contact details* writes the phone, WhatsApp

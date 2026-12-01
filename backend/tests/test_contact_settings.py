@@ -252,8 +252,10 @@ def test_generic_settings_write_is_audited_by_field_name(client, api, auth):
 def test_operator_cli_can_set_contact_without_a_browser(db):
     from app import mgmt_admin
 
+    fingerprint = mgmt_admin.target_identity(db)["fingerprint"]
     assert mgmt_admin.main(["--contact", "01711556677", "+8801711556677",
-                            "desk@example.org", "https://www.facebook.com/scholara.bd"]) == 0
+                            "desk@example.org", "https://www.facebook.com/scholara.bd",
+                            "--expect-target", fingerprint]) == 0
     db.expire_all()
     row = db.get(SiteSetting, 1)
     assert row.phones[0] == "+8801711556677"
@@ -263,8 +265,9 @@ def test_operator_cli_can_set_contact_without_a_browser(db):
 def test_operator_cli_rejects_an_invalid_value(db):
     from app import mgmt_admin
 
+    fingerprint = mgmt_admin.target_identity(db)["fingerprint"]
     with pytest.raises(SystemExit):
-        mgmt_admin.main(["--contact", "nope"])
+        mgmt_admin.main(["--contact", "nope", "--expect-target", fingerprint])
 
 
 def test_only_one_settings_row_exists(db):

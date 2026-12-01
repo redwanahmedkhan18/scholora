@@ -578,3 +578,58 @@ class SourceCheck(Base, TimestampMixin):
     final_url: Mapped[Optional[str]] = mapped_column(String(600))
     note: Mapped[Optional[str]] = mapped_column(String(300))
     checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+#: The kinds of applicant condition an institution publishes that are neither an admissions page nor
+#: an eligibility verdict. Kept as a small closed vocabulary so the reader can render each kind
+#: without asking what a free-text rule meant; an unrecognised kind is reported, never guessed at.
+CONSTRAINT_KINDS = (
+    "STUDY_GAP_MAX_YEARS",
+    "FOUNDATION_REQUIRED",
+    "DEGREE_RECOGNITION_REQUIRED",
+    "SUBJECT_REQUIREMENT",
+    "MINIMUM_GRADE",
+)
+
+
+class AdmissionConstraint(Base, TimestampMixin):
+    """A nationality-scoped admission condition an institution publishes (Campaign 27).
+
+    Debrecen's rule is the example that forced this table into existence: a Bangladeshi applicant's
+    study gap may be at most two years for foundation/undergraduate entry, four for graduate entry and
+    six for medical programmes. None of `bangladesh_eligibility`'s four statuses can hold that
+    without lying - "eligible" is false for a seven-year gap, "not verified" is false when the rule is
+    published verbatim, and "restricted" alone loses the number a student needs.
+
+    So the rule lives here, structured, and the *claim* that backs it lives in the verification
+    register like every other fact:
+
+    * ``verification_id`` points at a `DataVerification` row whose ``field_name`` is
+      ``admission_constraints`` and whose ``field_value`` is the institution's own wording. The
+      review workflow, the reviewer gate, the audit trail and the derivation are therefore unchanged:
+      a constraint is student-facing only when its claim is ``VERIFIED``.
+    * ``nationality_iso2`` is ``NULL`` for "all international applicants" and ISO 3166-1 alpha-2 when
+      the institution names a nationality. A Bangladesh-specific rule is never generalised to every
+      applicant, and a general rule is never presented as a Bangladesh-specific one.
+    * ``value_int`` holds the comparable number (years, for a study-gap rule) and ``official_label``
+      the institution's own phrase, because the phrase is what a dispute is argued against.
+    """
+    __tablename__ = "admission_constraints"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    verification_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("data_verifications.id", ondelete="SET NULL"), index=True)
+    entity_type: Mapped[str] = mapped_column(String(40), default="university", index=True)
+    entity_id: Mapped[int] = mapped_column(Integer, index=True)
+    #: NULL = applies to every international applicant; otherwise an ISO 3166-1 alpha-2 code.
+    nationality_iso2: Mapped[Optional[str]] = mapped_column(String(2), index=True)
+    constraint_kind: Mapped[str] = mapped_column(String(40), index=True)
+    #: Which admissions level the rule is stated for, when the institution scopes it that way.
+    admissions_level: Mapped[Optional[str]] = mapped_column(String(20))
+    value_int: Mapped[Optional[int]] = mapped_column(Integer)
+    value_text: Mapped[Optional[str]] = mapped_column(String(200))
+    official_label: Mapped[str] = mapped_column(String(300))
+    evidence_excerpt: Mapped[Optional[str]] = mapped_column(Text)
+    source_url: Mapped[Optional[str]] = mapped_column(String(600))
+    source_type: Mapped[Optional[str]] = mapped_column(String(60))
+    retrieved_at: Mapped[Optional[datetime]] = mapped_column(DateTime)

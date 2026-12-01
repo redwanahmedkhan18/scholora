@@ -19,7 +19,7 @@ from app.services import assistant
 from app.services import catalogue_integrity as integrity
 from sqlalchemy import select
 
-from task2_helpers import new_session, utc
+from task2_helpers import enrol_reviewer, new_session, utc
 
 
 @pytest.fixture
@@ -41,6 +41,7 @@ def _staff(role: str) -> dict:
     try:
         user = User(email=f"w9-{os.urandom(4).hex()}@scholara.test", full_name="W9 Probe",
                     password_hash="x", role=role, is_active=True)
+        enrol_reviewer(user)
         session.add(user)
         session.commit()
         return {"Authorization": f"Bearer {create_access_token(str(user.id), role)}"}

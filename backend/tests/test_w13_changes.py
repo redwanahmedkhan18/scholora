@@ -283,7 +283,7 @@ def test_replaying_the_same_import_records_no_second_version(db):
         cleanup(db, programme, university)
 
 
-def test_approving_a_change_does_not_by_itself_make_the_field_verified(client, api, auth, db):
+def test_approving_a_change_does_not_by_itself_make_the_field_verified(client, api, auth, db, reviewer_auth):
     university = _university(db, "w13-approve-uni")
     programme = _program(db, university, "w13-approve-prog")
     change = changes.record(db, entity_type="program", entity_id=programme.id,
@@ -292,7 +292,7 @@ def test_approving_a_change_does_not_by_itself_make_the_field_verified(client, a
     db.commit()
     try:
         res = client.post(f"{api}/admin/verification/changes/{change.id}/decide",
-                          headers=auth, json={"status": "APPROVED"})
+                          headers=reviewer_auth, json={"status": "APPROVED"})
         assert res.status_code == 200, res.text
         db.expire_all()
         assert db.get(CatalogueChange, change.id).status == "APPROVED"
@@ -305,7 +305,7 @@ def test_approving_a_change_does_not_by_itself_make_the_field_verified(client, a
         cleanup(db, programme, university)
 
 
-def test_rejecting_a_change_requires_a_reason(client, api, auth, db):
+def test_rejecting_a_change_requires_a_reason(client, api, auth, db, reviewer_auth):
     university = _university(db, "w13-reject-uni")
     programme = _program(db, university, "w13-reject-prog")
     change = changes.record(db, entity_type="program", entity_id=programme.id,
@@ -314,10 +314,10 @@ def test_rejecting_a_change_requires_a_reason(client, api, auth, db):
     db.commit()
     try:
         res = client.post(f"{api}/admin/verification/changes/{change.id}/decide",
-                          headers=auth, json={"status": "REJECTED"})
+                          headers=reviewer_auth, json={"status": "REJECTED"})
         assert res.status_code == 400
         res = client.post(f"{api}/admin/verification/changes/{change.id}/decide",
-                          headers=auth, json={"status": "REJECTED",
+                          headers=reviewer_auth, json={"status": "REJECTED",
                                               "note": "the source is a different campus"})
         assert res.status_code == 200, res.text
         db.expire_all()

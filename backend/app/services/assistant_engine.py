@@ -65,6 +65,10 @@ ABSOLUTE RULES — breaking any of these is a critical failure:
 # admission, acceptance or visa outcome is not.
 _OUTCOME = r"(admission|admit|accept|acceptance|get\s+in|getting\s+in|offer|visa|scholarship|approval|selection)"
 
+#: Intents whose answer is a policy statement rather than a fact about a record. They carry no
+#: citations by design, so the "no evidence" fallback must not overwrite them.
+POLICY_INTENTS = frozenset({"admission_guarantee"})
+
 PROHIBITED_CLAIMS: list[tuple[str, re.Pattern[str]]] = [
     # A number presented as an outcome likelihood, in any word order.
     ("admission_probability",
@@ -273,6 +277,24 @@ def _context_block(hits: List[Dict[str, Any]], structured: Dict[str, Any]) -> st
 
 
 # ----------------------------------------------------------------- main entry
+def _has_evidence(payload: Optional[Dict[str, Any]]) -> bool:
+    """Does this tool payload actually carry a record, or only empty containers?
+
+    ``bool({"programs": []})`` is ``True``, so the old ``grounded = bool(hits or data)``
+    certified a turn as grounded whenever a tool had run at all — with zero programmes
+    returned and zero corpus hits. The student was then shown "no verified record" text next
+    to a claim that the answer was grounded, and the claim validator counted the turn as
+    evidence-backed. Grounded means a row exists that a sentence can be written from.
+    """
+    for value in (payload or {}).values():
+        if isinstance(value, (list, tuple, dict, set)):
+            if value:
+                return True
+        elif value not in (None, "", 0, False):
+            return True
+    return False
+
+
 def ask(
     db: Session,
     question: str,
@@ -378,7 +400,12 @@ def ask(
     mode = "template"
     provider_name: Optional[str] = None
     provider_model: Optional[str] = None
-    if _llm_available() and (hits or data):
+    # Generation needs something to ground itself in. `data` is a dict, and a dict holding only
+    # empty lists is truthy, so this used to call the provider for a turn with no evidence at
+    # all: a wasted (billed, rate-limited) call, an answer the claim validator then emptied, and
+    # a `mode` of "llm" for text the student never received. No evidence now means no provider
+    # call, which is both honest and cheaper on the free tier.
+    if _llm_available() and (hits or _has_evidence(data)):
         profile = context.get("profile") or {}
         profile_note = (
             "STUDENT PROFILE (use only to tailor the explanation, never to predict an outcome): "
@@ -397,8 +424,12 @@ def ask(
         if not answer_text.strip() and hits:
             answer_text = _render_from_hits(hits)
 
-    grounded = bool(hits or data)
-    if not grounded:
+    has_candidates = bool(hits) or _has_evidence(data)
+    # A policy intent answers by declining, on purpose: "no one can promise you a place" is the
+    # complete answer, and it has no record behind it. Replacing it with "I have no record for that"
+    # would delete the refusal and leave the student to read a promise into the silence
+    # (Campaign 28, WT2).
+    if not has_candidates and (structured.get("intent") or "") not in POLICY_INTENTS:
         answer_text = (
             "I don't have a verified record covering that yet, so I won't guess. "
             "Search the universities or programmes pages, or ask a counselor on WhatsApp — "
@@ -462,11 +493,59 @@ def ask(
             "source_type": hit.get("source_type"), "verified_at": hit.get("verified_at"),
             "confidence": hit.get("confidence"),
         })
+    # The sources the answer actually quoted come first; a passage that merely ranked higher must
+    # not be listed ahead of the evidence the sentence was built from.
+    used = {c.get("url") for c in (structured.get("citations") or []) if c.get("url")}
+    if mode == "template" and used:
+        # A deterministic answer is rendered from the tool rows, so the passages it did not quote
+        # are not its evidence. Measured: "Is Tokyo Institute of Technology still a separate
+        # university?" answered correctly about Science Tokyo while listing six unrelated campuses
+        # first. In LLM mode the passages *are* the evidence, so this filter stays out of that path.
+        sources = [item for item in sources if item.get("url") in used]
+    sources.sort(key=lambda item: 0 if item.get("url") in used else 1)
     for citation in structured.get("citations", []) or []:
         url = citation.get("url")
         if url and url not in seen:
             seen.add(url)
             sources.append(citation)
+
+    # ---- grounded means "this answer asserts something we can support" ---------------
+    # Not "a chunk matched" and not "a row exists". Measured (Campaign 15): the question
+    # "What is the annual tuition at Institute of Science Tokyo?" matched the institution's
+    # passage, returned `grounded: true` with a citation, and then answered "Verified
+    # information is currently unavailable" - the evidence existed, the answer used none of it.
+    # The claim validator is the only thing that knows which sentences actually cite evidence, so
+    # grounding is taken from its record: at least one claim was checked and not rejected.
+    supported_claims = max(0, claim_result.checked - claim_result.rejected_count)
+    # The validator only extracts *quantitative* claims (a fee, a score, a date), so an answer
+    # that describes an institution in prose legitimately records zero claims. Grounding is
+    # therefore: the answer is not one of the "we cannot verify that" texts, and every claim it
+    # does make survived validation. Retrieval matching alone still never qualifies.
+    unresolved = ("Verified information is currently unavailable",
+                  "I don't have a verified record",
+                  "I can't answer that within our data-integrity rules")
+    asserts_nothing = any(marker in answer_text for marker in unresolved)
+    no_claims_made = claim_result.checked == 0
+    # A reply that only asks a question ("Tell me which university you mean") asserts nothing, so it
+    # is not grounded - even when an unrelated passage happened to match. Grounding is a promise
+    # about what the student is reading, and a clarification promises nothing yet.
+    asks_only = answer_text.strip().endswith("?") and not _has_evidence(data)
+    # A tool may know something the text markers cannot express: the Bangladesh eligibility answer
+    # says "our record does not confirm this", which asserts nothing, yet phrase-matching alone read
+    # it as an ordinary answer. When the answer is the tool's own text verbatim and the tool declares
+    # itself ungrounded, that verdict wins. A generated answer never inherits it: the validator, not
+    # the tool, decides what a rewritten paragraph supports.
+    # Compared structurally, not by matching text: the engine re-flows the answer it is given
+    # (spacing before a link is removed), so a substring test failed on a single space. In template
+    # mode the tool's text *is* the answer, so the tool's verdict is the honest one.
+    tool_withholds_grounding = mode == "template" and structured.get("grounded") is False
+    grounded = (bool(answer_text.strip()) and not asserts_nothing and not asks_only
+                and not tool_withholds_grounding
+                and (no_claims_made or supported_claims > 0))
+    if not grounded:
+        # An answer with nothing supportable in it must not keep the candidate set's citations:
+        # a source listed beside a sentence it did not support is worse than no source.
+        sources = []
 
     # ---- layer 6: audit trail -----------------------------------------
     latency = int((time.time() - started) * 1000)

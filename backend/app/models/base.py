@@ -2,8 +2,9 @@
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, JSON, String, Text
+from sqlalchemy import JSON, DateTime, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
 
 # PostgreSQL has two JSON types and the difference is not cosmetic. Plain `json` stores the
 # document as text and has NO equality operator, so any query with SELECT DISTINCT over a table
@@ -14,7 +15,6 @@ from sqlalchemy.dialects.postgresql import JSONB
 # SQLAlchemy's generic JSON maps to `json` on PostgreSQL, so it has to be asked for explicitly.
 # The variant keeps SQLite on its own JSON type, where this distinction does not exist.
 JSONType = JSON().with_variant(JSONB(), "postgresql")
-from sqlalchemy.orm import Mapped, mapped_column
 
 
 def utcnow() -> datetime:

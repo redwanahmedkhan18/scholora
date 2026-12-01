@@ -30,6 +30,8 @@ def test_every_scheduled_job_is_a_registered_job():
         "reindex_knowledge", "campaign_metrics", "check_source_links",
         # W7: drains the durable object-deletion queue left by a profile erasure.
         "process_pending_deletions",
+        # C23: one bounded, resumable pass over the verified official admissions sources.
+        "monitor_admissions_sources",
     }
 
 

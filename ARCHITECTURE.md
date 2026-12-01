@@ -373,6 +373,28 @@ Attribution follows the account, not a text field: `verified_by` is written from
 reviewer, a caller cannot name a colleague as the decider, and the uploader of a record cannot
 confirm it on any path — including `POST /admin/verification/sources/verify`.
 
+### 5.7 Reviewer onboarding and the decision session
+
+A decision requires three things at once (`core/reviewer.py::refusal_reason`): a reviewer role
+(`ADMIN` or `DATA_MANAGER`), an **enrolled** TOTP factor on that account, and a password that is not
+one of the published demonstration passwords. Any failure is a safe refusal with a machine-readable
+code (`role_insufficient`, `mfa_not_enrolled`, `published_credential`, `account_inactive`) and no
+secret. `GET /admin/verification/readiness` returns that verdict for the signed-in account so the UI
+can explain a blocked session before a click, and `GET /admin/verification/queue` embeds it beside
+the claims.
+
+The queue names what a reviewer is deciding: the institution or programme label, the destination,
+the claim's scope (`INSTITUTION` / `ADMISSIONS` / `PROGRAMME` / `COHORT`), the exact attested value,
+the source URL and type, and the parent record's **derived** state. It returns evidence only — a
+reading is never placed in the queue, and the UI arms an action then asks the reviewer to confirm it
+before any request is sent, so a single stray click cannot record a verification.
+
+Provisioning is owner-only and off the HTTP surface: `python -m app.mgmt_admin --create-reviewer`
+creates a `DATA_MANAGER` with a password read from stdin (a published one is refused) and leaves MFA
+unenrolled, and `--set-role` promotes an existing real account. Neither creates a session nor
+approves anything. This is the only supported way to add a reviewer; the seeded demo account cannot
+silently become one.
+
 ## 6. Retrieval
 
 ```

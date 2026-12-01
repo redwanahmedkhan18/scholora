@@ -29,7 +29,7 @@ from app.models.education import (
 from app.services import catalogue_writes, review
 from sqlalchemy import select
 
-from task2_helpers import new_session, utc
+from task2_helpers import enrol_reviewer, new_session, utc
 
 
 def _staff_headers(role: str) -> dict:
@@ -39,6 +39,7 @@ def _staff_headers(role: str) -> dict:
     try:
         user = User(email=f"{role.lower()}-{os.urandom(4).hex()}@h1.scholara.test",
                     full_name=f"{role} Probe", password_hash="x", role=role, is_active=True)
+        enrol_reviewer(user)
         db.add(user)
         db.commit()
         token = create_access_token(str(user.id), role)

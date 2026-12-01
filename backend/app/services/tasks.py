@@ -249,6 +249,22 @@ def process_pending_deletions(limit: int = 200) -> Dict[str, Any]:
                 **erasure.process_pending_object_deletions(db, limit=limit)}
 
 
+def monitor_admissions_sources(limit: int = 5) -> Dict[str, Any]:
+    """One bounded pass over the verified official admissions sources (Campaign 23).
+
+    Bounded by ``limit`` sources per execution, resumable through the durable ``MonitorJob`` cursor
+    and lease-guarded, so it is safe on a free instance that may sleep or restart mid-run: the next
+    execution continues where this one stopped rather than starting over. It never changes a claim's
+    verification status and never promotes a candidate.
+    """
+    from app.services import monitor
+
+    with SessionLocal() as db:
+        result = monitor.run_monitor(db, limit=limit, allow_discovery=True)
+        db.commit()
+        return {"job": "monitor_admissions_sources", **result}
+
+
 JOBS: Dict[str, Callable[[], Dict[str, Any]]] = {
     "verification_sweep": verification_sweep,
     "deadline_reminders": deadline_reminders,
@@ -257,6 +273,7 @@ JOBS: Dict[str, Callable[[], Dict[str, Any]]] = {
     "campaign_metrics": campaign_metrics,
     "check_source_links": check_source_links,
     "process_pending_deletions": process_pending_deletions,
+    "monitor_admissions_sources": monitor_admissions_sources,
 }
 
 # interval in seconds between runs for the in-process scheduler
@@ -268,6 +285,9 @@ SCHEDULE: Dict[str, int] = {
     "reindex_knowledge": 3600,
     "process_pending_deletions": 300,
     "campaign_metrics": 1800,
+    # Daily: new admissions guides appear over weeks, and a polite monitor does not hammer other
+    # people's servers. Each pass does bounded work, so a sleeping instance simply resumes later.
+    "monitor_admissions_sources": 24 * 3600,
 }
 
 
@@ -338,6 +358,10 @@ def build_celery_app(broker_url: str, result_backend: str = "") -> Any:
         # should not hammer other people's servers.
         "check-source-links": {"task": "scholara.check_source_links",
                                 "schedule": crontab(hour=3, minute=30, day_of_week=0)},
+        # Daily, early: one bounded pass over the verified official admissions sources. The job
+        # keeps its own cursor and lease in the database, so a missed or interrupted run resumes.
+        "monitor-admissions-sources": {"task": "scholara.monitor_admissions_sources",
+                                       "schedule": crontab(hour=4, minute=15)},
     }
     return app
 

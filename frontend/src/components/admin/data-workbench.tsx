@@ -3,6 +3,12 @@
 import { useCallback, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AuthError, adminFetch } from "@/lib/admin";
+import {
+  availableActions,
+  consequenceText,
+  planDecision,
+  type ReviewAction,
+} from "@/lib/review-actions";
 
 type Dict = Record<string, any>;
 
@@ -340,6 +346,21 @@ const STATUS_TONE: Dict = {
   CONFLICTING: "bg-rose-100 text-rose-800",
   OUTDATED: "bg-orange-100 text-orange-800",
   UNVERIFIED: "bg-slate-100 text-slate-600",
+  WITHDRAWN: "bg-slate-200 text-slate-700",
+  RETIRED: "bg-slate-200 text-slate-500",
+};
+
+const SCOPE_LABEL: Dict = {
+  INSTITUTION: "institution",
+  ADMISSIONS: "admissions",
+  PROGRAMME: "programme",
+  COHORT: "eligibility / condition",
+};
+
+const STATE_TONE: Dict = {
+  VERIFIED: "bg-emerald-100 text-emerald-800",
+  NEEDS_REVIEW: "bg-amber-100 text-amber-900",
+  NO_REGISTER: "bg-slate-100 text-slate-600",
 };
 
 function VerificationQueue() {
@@ -347,29 +368,79 @@ function VerificationQueue() {
   const path = `/verification/queue${filter ? `?status=${filter}` : ""}`;
   const { data, error, loading, reload } = useResource<Dict>(path);
   const [busy, setBusy] = useState(0);
+  // The note is per row, because two decisions on two claims are two records with two reasons. It is
+  // required for every non-approval: the API refuses "not approved" without one, and the reason is
+  // what a later dispute examines (Campaign 28).
+  const [notes, setNotes] = useState<Dict>({});
+  const [problem, setProblem] = useState<{ id: number; text: string } | null>(null);
+  // Every decision is a two-step action: choosing an action only *arms* it; the reviewer sees the
+  // consequence and must confirm. A single stray click cannot record a verification decision.
+  const [confirming, setConfirming] = useState<{ id: number; action: ReviewAction } | null>(null);
 
-  const resolve = async (id: number, status: string) => {
-    setBusy(id);
+  const arm = (row: Dict, action: ReviewAction) => {
+    setProblem(null);
+    setConfirming({ id: Number(row.id), action });
+  };
+
+  const decide = async (row: Dict, action: ReviewAction) => {
+    const plan = planDecision(
+      Number(row.id), action, String(notes[row.id] ?? ""), String(row.status ?? ""),
+    );
+    if (!plan.ok) {
+      setProblem({ id: Number(row.id), text: plan.reason });
+      setConfirming(null);
+      return;
+    }
+    setBusy(Number(row.id));
+    setProblem(null);
     try {
-      await adminFetch(`/verification/${id}/resolve`, {
-        method: "POST", body: JSON.stringify({ status }),
+      await adminFetch(plan.request.path, {
+        method: "POST", body: JSON.stringify(plan.request.body),
       });
+      setNotes((current) => ({ ...current, [row.id]: "" }));
+      setConfirming(null);
       await reload();
+    } catch (err) {
+      setProblem({
+        id: Number(row.id),
+        text: err instanceof AuthError ? err.message : (err as Error)?.message ?? "The decision failed.",
+      });
     } finally { setBusy(0); }
   };
+
+  const readiness = data?.readiness;
 
   return (
     <Panel
       title="Verification queue"
-      hint="Field-level provenance. Resolving a field also moves the parent record's confidence state."
+      hint="Each row is one piece of evidence awaiting a person's decision. Approving marks this field as certified; a record becomes presentable only when every registered field is approved and nothing is pending. Choosing an action asks you to confirm it first."
       action={
         <select className="rounded-lg border border-slate-300 px-2 py-1 text-xs"
-          value={filter} onChange={(e) => setFilter(e.target.value)}>
+          value={filter} onChange={(e) => setFilter(e.target.value)}
+          aria-label="Filter the queue by claim status">
           <option value="">All statuses</option>
           {Object.keys(STATUS_TONE).map((s) => <option key={s} value={s}>{s}</option>)}
         </select>
       }
     >
+      {readiness && !readiness.can_decide && (
+        <div role="status" aria-live="polite"
+          className="mb-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-[11px] leading-relaxed text-amber-900">
+          <p className="font-bold">You can inspect the queue, but a decision will not be accepted yet.</p>
+          <p className="mt-1">{readiness.message}</p>
+          <p className="mt-1 text-amber-800">
+            Required: an account with the DATA_MANAGER role (or ADMIN), a unique unpublished password,
+            and an enrolled authenticator app. The owner provisions the account; you enrol your own
+            authenticator. Nothing here approves a claim on your behalf.
+          </p>
+        </div>
+      )}
+      {readiness && readiness.can_decide && (
+        <div role="status" className="mb-3 rounded-xl border border-emerald-200 bg-emerald-50 p-2.5 text-[11px] text-emerald-900">
+          Your account may decide claims. Every action below records your identity, the time and your reason.
+        </div>
+      )}
+
       {error && <p className="text-xs text-rose-700">{error}</p>}
       {loading && <p className="py-6 text-center text-xs text-slate-500">Loading…</p>}
 
@@ -390,38 +461,125 @@ function VerificationQueue() {
 
           <div className="max-h-96 overflow-auto">
             <table className="w-full text-left text-[11px]">
+              <caption className="sr-only">
+                Verification claims awaiting a decision, with their institution, scope, evidence and source.
+              </caption>
               <thead className="sticky top-0 bg-slate-50 text-[10px] uppercase tracking-wide text-slate-500">
-                <tr><th className="p-1.5">Record</th><th>Field</th><th>Value</th><th>Source</th><th>Status</th><th /></tr>
+                <tr>
+                  <th scope="col" className="p-1.5">Record</th>
+                  <th scope="col">Claim &amp; scope</th>
+                  <th scope="col">Value</th>
+                  <th scope="col">Evidence</th>
+                  <th scope="col">Status</th>
+                  <th scope="col"><span className="sr-only">Decision</span></th>
+                </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {(data.items ?? []).map((r: Dict) => (
-                  <tr key={r.id}>
-                    <td className="p-1.5 text-slate-600">{r.entity_type} #{r.entity_id}</td>
-                    <td className="font-semibold text-slate-800">{r.field_name}</td>
-                    <td className="max-w-[16rem] truncate text-slate-700">{r.field_value}</td>
-                    <td className="max-w-[14rem] truncate">
+                  <tr key={r.id} className="align-top">
+                    <td className="p-1.5 text-slate-600">
+                      <span className="block font-semibold text-slate-800">{r.entity_label ?? `${r.entity_type} #${r.entity_id}`}</span>
+                      <span className="block text-[10px] text-slate-500">
+                        {r.destination ?? r.entity_type} · {r.entity_type} #{r.entity_id}
+                      </span>
+                      {r.entity_state && (
+                        <span className={`mt-1 inline-block rounded px-1 py-0.5 text-[9px] font-bold ${STATE_TONE[r.entity_state] ?? "bg-slate-100"}`}
+                          title="Register-derived state of the whole record, not of this one claim">
+                          record: {r.entity_state}
+                        </span>
+                      )}
+                    </td>
+                    <td className="text-slate-800">
+                      <span className="block font-semibold">{r.field_name}</span>
+                      <span className="block text-[10px] uppercase tracking-wide text-slate-500">
+                        {SCOPE_LABEL[r.scope] ?? r.scope ?? "—"}
+                      </span>
+                    </td>
+                    <td className="max-w-[16rem] break-words text-slate-700">{r.field_value}</td>
+                    <td className="max-w-[16rem] text-slate-600">
                       {r.source_url
                         ? <a href={r.source_url} target="_blank" rel="noopener noreferrer nofollow"
-                            className="text-brand-800 hover:underline">{r.source_url}</a>
-                        : <span className="text-rose-600">none</span>}
+                            className="break-all text-brand-800 hover:underline">{r.source_url}</a>
+                        : <span className="text-rose-600">no source recorded</span>}
+                      <span className="mt-0.5 block text-[10px] text-slate-500">{r.source_type}</span>
+                      {r.retrieved_at && <span className="block text-[10px] text-slate-500">retrieved {String(r.retrieved_at).slice(0, 10)}</span>}
+                      {r.verified_at && r.verified_by && (
+                        <span className="block text-[10px] text-slate-500">verified {String(r.verified_at).slice(0, 10)} by {r.verified_by}</span>
+                      )}
                       {r.conflict_with && (
                         <p className="text-[10px] text-rose-700">
                           was {String(r.conflict_with.previous_value).slice(0, 30)} (from {r.conflict_with.previous_source ?? "?"})
                         </p>
                       )}
                     </td>
-                    <td><span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${STATUS_TONE[r.status] ?? ""}`}>{r.status}</span></td>
                     <td>
-                      <div className="flex gap-1">
-                        <button type="button" disabled={busy === r.id} onClick={() => resolve(r.id, "VERIFIED")}
-                          className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-500">
-                          verify
-                        </button>
-                        <button type="button" disabled={busy === r.id} onClick={() => resolve(r.id, "OUTDATED")}
-                          className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-300">
-                          outdated
-                        </button>
+                      <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${STATUS_TONE[r.status] ?? ""}`}>{r.status}</span>
+                    </td>
+                    <td className="min-w-[12rem]">
+                      <textarea
+                        className="mb-1 w-44 rounded border border-slate-300 px-1.5 py-1 text-[10px]"
+                        rows={2}
+                        placeholder="What did you check? (required unless approving)"
+                        value={String(notes[r.id] ?? "")}
+                        onChange={(e) => setNotes((n) => ({ ...n, [r.id]: e.target.value }))}
+                        aria-label={`Decision note for claim ${r.id}`}
+                      />
+                      <div className="flex flex-wrap gap-1">
+                        {availableActions(String(r.status ?? "")).map((action) => (
+                          <button
+                            key={action}
+                            type="button"
+                            disabled={busy === r.id || (readiness && !readiness.can_decide)}
+                            title={consequenceText(action, String(r.status ?? ""))}
+                            aria-label={`${action} claim ${r.id}`}
+                            onClick={() => arm(r, action)}
+                            className={
+                              action === "VERIFIED"
+                                ? "rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-emerald-500 disabled:bg-slate-300"
+                                : action === "WITHDRAW" || action === "RETIRE"
+                                  ? "rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-rose-500 disabled:bg-slate-300"
+                                  : "rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-bold text-slate-700 hover:bg-slate-300 disabled:text-slate-400"
+                            }
+                          >
+                            {{
+                              VERIFIED: "verify",
+                              NEEDS_REVIEW: "send back",
+                              OUTDATED: "outdated",
+                              CONFLICTING: "conflicting",
+                              WITHDRAW: "withdraw",
+                              RETIRE: "retire as non-evidence",
+                            }[action]}
+                          </button>
+                        ))}
                       </div>
+                      {confirming?.id === Number(r.id) && (
+                        <div role="alertdialog" aria-label={`Confirm ${confirming.action} for claim ${r.id}`}
+                          className="mt-1 max-w-[16rem] rounded-lg border border-slate-300 bg-slate-50 p-2">
+                          <p className="text-[10px] font-semibold text-slate-800">
+                            Confirm {confirming.action.replace("_", " ").toLowerCase()} for claim {r.id}?
+                          </p>
+                          <p className="mt-0.5 text-[10px] leading-snug text-slate-600">
+                            {consequenceText(confirming.action, String(r.status ?? ""))}
+                          </p>
+                          <p className="mt-0.5 text-[10px] text-rose-700">
+                            This records your identity and the time as a real decision.
+                          </p>
+                          <div className="mt-1 flex gap-1">
+                            <button type="button" disabled={busy === r.id}
+                              onClick={() => decide(r, confirming.action)}
+                              className="rounded bg-brand-900 px-1.5 py-0.5 text-[10px] font-bold text-white hover:bg-brand-800 disabled:bg-slate-300">
+                              Confirm
+                            </button>
+                            <button type="button" onClick={() => setConfirming(null)}
+                              className="rounded bg-white px-1.5 py-0.5 text-[10px] font-bold text-slate-700 ring-1 ring-slate-300 hover:bg-slate-100">
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {problem?.id === Number(r.id) && (
+                        <p className="mt-1 max-w-[16rem] text-[10px] leading-snug text-rose-700" role="alert">{problem.text}</p>
+                      )}
                     </td>
                   </tr>
                 ))}

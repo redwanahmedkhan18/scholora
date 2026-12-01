@@ -43,7 +43,15 @@ def _authenticate(authorization: Optional[str], db: Session) -> tuple[User, dict
     except Exception as exc:
         # Chain the cause for the log, but never echo the driver/token message to the caller.
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token") from exc
-    user = db.get(User, int(payload.get("sub", 0)))
+    # A subject that is not an integer is an authentication failure, not a server error. Casting it
+    # with int() let a signed token carrying any other subject raise ValueError inside the request and
+    # answer 500 with a stack trace - a malformed credential must read as a refused credential
+    # (Campaign 28, WT2 finding 1).
+    try:
+        subject = int(payload.get("sub") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token") from None
+    user = db.get(User, subject) if subject > 0 else None
     if not user or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found or inactive")
     return user, payload
@@ -84,6 +92,27 @@ def require_role(minimum: str = "COUNSELOR"):
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Insufficient permissions")
         return user
     return _dep
+
+
+def require_reviewer(user: User = Depends(current_user),
+                     db: Session = Depends(get_db)) -> User:
+    """A user who may *decide* a verification claim (Campaign 26).
+
+    Stricter than ``require_role("DATA_MANAGER")`` on purpose: role ranking alone let the seeded
+    demonstration account - whose password ships in this repository - approve claims that students
+    then see as verified. This dependency adds the two conditions the role cannot express: an enrolled
+    second factor, and a credential that is not published. The refusal is audited.
+    """
+    from app.core import reviewer
+
+    reason = reviewer.refusal_reason(user)
+    if reason is not None:
+        reviewer.record_refusal(db, user, reason, action="require_reviewer",
+                                entity_type=None, entity_id=None)
+        code = status.HTTP_401_UNAUTHORIZED if reason == reviewer.ACCOUNT_INACTIVE \
+            else status.HTTP_403_FORBIDDEN
+        raise HTTPException(code, reviewer.MESSAGES[reason])
+    return user
 
 
 def require_staff(user: User = Depends(current_user)) -> User:

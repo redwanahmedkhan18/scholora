@@ -171,10 +171,38 @@ def ranking(r) -> Dict[str, Any]:
             "provenance": provenance(r)}
 
 
+def verified_institution_type(u) -> Optional[str]:
+    """The institution type a **verified claim** attests to, or ``None``.
+
+    Returns the claim's value rather than the column's, because those two can disagree and the
+    disagreement must not be shown as fact: measured (Campaign 25B), Ritsumeikan's register certified
+    ``PRIVATE`` while the stored column still held the demonstration default ``PUBLIC``, and this
+    serializer printed the column. A reviewer approved one value; that is the value a student may see.
+    """
+    from sqlalchemy.orm import object_session
+
+    from app.models.crm import DataVerification
+
+    session = object_session(u)
+    if session is None:
+        return None
+    row = (session.query(DataVerification)
+           .filter(DataVerification.entity_type == "university",
+                   DataVerification.entity_id == u.id,
+                   DataVerification.field_name == "institution_type",
+                   DataVerification.status == "VERIFIED")
+           .order_by(DataVerification.id.desc())
+           .first())
+    return (row.field_value or None) if row is not None else None
+
+
 def university(u, full: bool = False, program_count: Optional[int] = None) -> Dict[str, Any]:
     data = {
         "id": u.id, "name": u.name, "slug": u.slug, "city": u.city, "campus": u.campus,
-        "logo_url": u.logo_url, "hero_image": u.hero_image, "institution_type": u.institution_type,
+        "logo_url": u.logo_url, "hero_image": u.hero_image,
+        # A defaulted column is not provenance: the public payload carries a type only when a
+        # VERIFIED field claim backs it (Campaign 19), so no API consumer can read a guess as fact.
+        "institution_type": verified_institution_type(u),
         "established_year": u.established_year, "website": u.website,
         "country": {"id": u.country.id, "name": u.country.name, "slug": u.country.slug,
                     "flag_emoji": u.country.flag_emoji} if u.country else None,
@@ -184,6 +212,36 @@ def university(u, full: bool = False, program_count: Optional[int] = None) -> Di
         "provenance": provenance(u),
     }
     if full:
+        from sqlalchemy.orm import object_session
+
+        from app.services import admissions as admissions_service
+
+        session = object_session(u)
+        # Verified admissions pages by degree level, most general first. A level with no verified
+        # page is absent rather than filled with a general URL: the API says what was verified.
+        data["admissions_links"] = (
+            admissions_service.admissions_links(session, u.id) if session is not None else [])
+        # Every approved admissions cycle for the institution, newest first, with the level, page
+        # and scope it belongs to (Campaign 23). A candidate is absent: machine findings are not
+        # guidance, and this payload is student-facing.
+        data["admissions_cycles"] = (
+            admissions_service.institution_cycles(session, u.id) if session is not None else [])
+        # Bangladesh-specific eligibility is a different fact from "international admissions are
+        # open", so it is served with its own status and provenance (Campaign 24). The default is
+        # an honest "not verified", never an inferred yes (Campaign 24).
+        from app.services import bangladesh as bangladesh_service
+
+        data["bangladesh_eligibility"] = (
+            bangladesh_service.summary(session, university_id=u.id)
+            if session is not None else None)
+        # A published nationality-scoped rule (a study-gap maximum, a required foundation year) is a
+        # different fact from "eligible / not verified", and Campaign 27 gives it its own slot so a
+        # nuance cannot be squeezed into a status that would misstate it. Only approved claims appear.
+        from app.services import constraints as constraints_service
+
+        data["admission_constraints"] = (
+            constraints_service.summary_for_students(session, u.id)
+            if session is not None else None)
         data.update({
             "overview": u.overview, "accreditation": u.accreditation, "student_count": u.student_count,
             "international_students": u.international_students, "student_life": u.student_life,

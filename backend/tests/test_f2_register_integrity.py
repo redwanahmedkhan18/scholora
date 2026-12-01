@@ -35,7 +35,7 @@ from app.models.education import Program, University
 from app.services import review
 from sqlalchemy import select, text
 
-from task2_helpers import cleanup, new_session, utc
+from task2_helpers import cleanup, enrol_reviewer, new_session, utc
 
 
 # ---------------------------------------------------------------- fixtures
@@ -44,6 +44,7 @@ def staff_headers(role: str) -> dict:
     try:
         user = User(email=f"{role.lower()}-f2-{os.urandom(4).hex()}@scholara.test",
                     full_name=f"F2 {role}", password_hash="x", role=role, is_active=True)
+        enrol_reviewer(user)
         db.add(user)
         db.commit()
         return {"Authorization": f"Bearer {create_access_token(str(user.id), role)}",

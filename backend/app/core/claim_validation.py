@@ -40,7 +40,10 @@ _YEAR_RE = re.compile(r"\b(20\d{2})\b")
 _DATE_RE = re.compile(
     r"\b(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+20\d{2}"
     r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+20\d{2}"
-    r"|20\d{2}-\d{2}-\d{2})\b", re.I)
+    r"|20\d{2}-\d{2}-\d{2})"
+    # An ISO timestamp carries the same calendar date: "last verified 2026-11-29T00:00:00" is a
+    # date the record holds, so a sentence quoting 2026-11-29 must be supportable by it.
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b", re.I)
 _NUM_RE = re.compile(r"(?<![\w.])([0-9][0-9,]*(?:\.[0-9]+)?)(?![\w])")
 
 _MONEY_KEYS = ("tuition", "fee", "cost", "amount", "stipend", "living", "budget", "deposit",

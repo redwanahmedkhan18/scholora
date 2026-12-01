@@ -1,12 +1,12 @@
 """CMS + marketing models - everything the consultancy can change without a developer (§94)."""
-from datetime import date, datetime
-from typing import Any, List, Optional
+from datetime import datetime
+from typing import List, Optional
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
-from app.models.base import SeoMixin, TimestampMixin, JSONType
+from app.models.base import JSONType, SeoMixin, TimestampMixin
 
 
 class RuntimeSetting(Base, TimestampMixin):

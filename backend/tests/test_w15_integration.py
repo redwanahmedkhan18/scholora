@@ -20,7 +20,7 @@ from app.models.education import Country, Program, University
 from app.services import assistant, catalogue_changes, importer, scoping
 from sqlalchemy import select
 
-from task2_helpers import new_session, utc
+from task2_helpers import enrol_reviewer, new_session, utc
 
 
 @pytest.fixture
@@ -38,6 +38,7 @@ def _staff(role: str = "DATA_MANAGER") -> dict:
     try:
         user = User(email=f"w15-{os.urandom(4).hex()}@scholara.test", full_name="W15 Probe",
                     password_hash="x", role=role, is_active=True)
+        enrol_reviewer(user)
         session.add(user)
         session.commit()
         return {"Authorization": f"Bearer {create_access_token(str(user.id), role)}",
@@ -89,7 +90,7 @@ def _cleanup_programme(db, slug):
 # =====================================================================
 # scenarios 1-7: ingest -> unverified -> review -> material change -> decision
 # =====================================================================
-def test_scenario_ingest_review_change_and_publish(client, api, auth, db):
+def test_scenario_ingest_review_change_and_publish(client, api, auth, db, reviewer_auth):
     slug = "w15-lifecycle"
     actor = "uploader@scholara.test"
     try:
@@ -120,7 +121,7 @@ def test_scenario_ingest_review_change_and_publish(client, api, auth, db):
             DataVerification.entity_id == programme.id).all()
         assert fields
         for field in fields:
-            res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=auth,
+            res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=reviewer_auth,
                               json={"status": "VERIFIED"})
             assert res.status_code == 200, res.text
         db.expire_all()
@@ -152,7 +153,7 @@ def test_scenario_ingest_review_change_and_publish(client, api, auth, db):
 
         # 7. The reviewer rejects the change with a reason.
         res = client.post(f"{api}/admin/verification/changes/{pending[0].id}/decide",
-                          headers=auth, json={"status": "REJECTED",
+                          headers=reviewer_auth, json={"status": "REJECTED",
                                               "note": "the new page is a different campus"})
         assert res.status_code == 200, res.text
         db.expire_all()
@@ -290,7 +291,7 @@ def test_scenario_matching_and_assistant_agree_on_a_verified_record(db):
 # =====================================================================
 # scenarios 10-12 + 15: W7 and W4 contracts survive the new workflow
 # =====================================================================
-def test_scenario_privacy_and_audit_contracts_survive(client, api, auth, db):
+def test_scenario_privacy_and_audit_contracts_survive(client, api, auth, db, reviewer_auth):
     slug = "w15-privacy"
     try:
         country = _country(db)
@@ -326,7 +327,7 @@ def test_scenario_privacy_and_audit_contracts_survive(client, api, auth, db):
         assert after == before + 1
 
         # 15. A failed review action leaves nothing behind.
-        unknown = client.post(f"{api}/admin/verification/99999999/resolve", headers=auth,
+        unknown = client.post(f"{api}/admin/verification/99999999/resolve", headers=reviewer_auth,
                               json={"status": "VERIFIED"})
         assert unknown.status_code == 404
 

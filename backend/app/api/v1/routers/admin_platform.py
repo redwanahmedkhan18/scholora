@@ -14,6 +14,7 @@ Everything here is ADMIN-only and audit logged. Secrets are never echoed back.
 from __future__ import annotations
 
 import json
+from datetime import date
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -24,10 +25,11 @@ from sqlalchemy.orm import Session
 
 from app.api import serializers as S
 from app.core import embeddings as E
-from app.core import llm, runtime
+from app.core import llm, reviewer, runtime
 from app.core.database import get_db
-from app.core.deps import require_role
+from app.core.deps import require_reviewer, require_role
 from app.models.crm import AuditLog, DataVerification, ImportBatch, ImportRow, User
+from app.models.education import Country, Program, University
 from app.services import email as email_service
 from app.services import email_templates, importer, readiness, retrieval, source_verification
 
@@ -544,34 +546,195 @@ def _batch_payload(batch: ImportBatch, include_rows: bool) -> Dict[str, Any]:
 
 
 # ===========================================================================  verification queue
+#: Fields that are cohort- or nationality-scoped rather than facts about the institution. They are
+#: decided on their own axis (Campaign 27) and must never be read as institutional verification.
+COHORT_FIELDS = frozenset({"bangladesh_eligibility", "admission_constraints"})
+ADMISSIONS_FIELDS = frozenset({
+    "admissions_page", "admissions_page_undergraduate", "admissions_page_graduate",
+    "admissions_page_doctoral", "admissions_scope_graduate", "admissions_scope_undergraduate",
+    "ielts_overall", "ielts_min_component", "toefl_ibt", "pte_academic", "duolingo_english_test",
+    "english_requirement", "tuition_annual", "tuition_total", "application_fee",
+    "application_deadline", "intake",
+})
+
+
+def _conflict_payload(raw: Optional[str]) -> Any:
+    """Parse the stored conflict note without ever failing the queue.
+
+    ``conflict_with`` is written as JSON by the importer, but older rows and manual notes can hold
+    plain text. ``json.loads`` on those raised inside the queue handler and answered 500, so a
+    reviewer could be locked out of the whole queue by one malformed row. A conflict note is
+    advisory context, never a decision, so the queue degrades to showing the raw text.
+    """
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return {"note": str(raw)}
+
+
+def _claim_scope(record: DataVerification) -> str:
+    """Which layer a claim belongs to, so a reviewer never mistakes one for another.
+
+    ``INSTITUTION`` (identity and general facts), ``ADMISSIONS`` (a route or requirement),
+    ``PROGRAMME`` (a programme-scoped requirement) or ``COHORT`` (nationality-scoped eligibility or
+    admission condition). Institution verification, admissions-route verification and Bangladesh
+    eligibility are separate states and the queue must say which one a row touches.
+    """
+    if record.entity_type in ("program", "program_requirement"):
+        return "PROGRAMME"
+    if (record.field_name or "").strip().lower() in COHORT_FIELDS:
+        return "COHORT"
+    if (record.field_name or "").strip().lower() in ADMISSIONS_FIELDS:
+        return "ADMISSIONS"
+    return "INSTITUTION"
+
+
+def _reviewer_readiness(user: User) -> Dict[str, Any]:
+    """Whether this account can decide, and the plain reason when it cannot.
+
+    Read-only and safe to return to the reviewer themselves: it exposes the *reason code* the gate
+    would give (role / MFA / published credential / inactive) and no secret. It mirrors
+    ``reviewer.refusal_reason`` so the UI can explain a blocked session instead of guessing.
+    """
+    reason = reviewer.refusal_reason(user)
+    return {
+        "can_decide": reason is None,
+        "reason": reason,
+        "message": reviewer.MESSAGES.get(reason, "") if reason else
+                   "This account may decide verification claims.",
+        "role": getattr(user, "role", None),
+        "mfa_enrolled": bool(getattr(user, "mfa_confirmed_at", None)),
+    }
+
+
+def _entity_context(db: Session, records: List[DataVerification]) -> Dict[tuple, Dict[str, Any]]:
+    """Institution/programme labels, destination and derived state, resolved in bulk.
+
+    The queue showed ``university #19``; a reviewer had to look the record up to know what it was.
+    This resolves the label and the register-derived state once per distinct entity, so the queue can
+    say *what* is being decided and whether the record is currently withheld.
+    """
+    from app.services import review as review_service
+
+    uni_ids = {r.entity_id for r in records if r.entity_type == "university"}
+    prog_ids = {r.entity_id for r in records if r.entity_type in ("program", "program_requirement")}
+    universities = {u.id: u for u in db.execute(
+        select(University).where(University.id.in_(uni_ids))).scalars().all()} if uni_ids else {}
+    programs = {p.id: p for p in db.execute(
+        select(Program).where(Program.id.in_(prog_ids))).scalars().all()} if prog_ids else {}
+    # A programme claim's institution comes from the programme row.
+    parent_ids = {p.university_id for p in programs.values() if p.university_id}
+    missing = parent_ids - set(universities)
+    if missing:
+        universities.update({u.id: u for u in db.execute(
+            select(University).where(University.id.in_(missing))).scalars().all()})
+    country_ids = {u.country_id for u in universities.values() if u.country_id}
+    countries = {c.id: c for c in db.execute(
+        select(Country).where(Country.id.in_(country_ids))).scalars().all()} if country_ids else {}
+
+    state_cache: Dict[tuple, Dict[str, Any]] = {}
+
+    def state(entity_type: str, entity_id: int) -> Dict[str, Any]:
+        key = (entity_type, entity_id)
+        if key not in state_cache:
+            try:
+                state_cache[key] = review_service.explain_entity_state(db, entity_type, entity_id)
+            except Exception:                                    # noqa: BLE001 - never fail the queue
+                state_cache[key] = {"state": None, "reason": None, "supplementary": {}}
+        return state_cache[key]
+
+    context: Dict[tuple, Dict[str, Any]] = {}
+    for r in records:
+        if r.entity_type == "university":
+            uni = universities.get(r.entity_id)
+            label = uni.name if uni else f"university #{r.entity_id}"
+            country = countries.get(uni.country_id) if uni else None
+            derived = state("university", r.entity_id)
+        elif r.entity_type in ("program", "program_requirement"):
+            prog = programs.get(r.entity_id)
+            uni = universities.get(prog.university_id) if prog and prog.university_id else None
+            label = (f"{prog.name} — {uni.name}" if prog and uni else (prog.name if prog else
+                     f"programme #{r.entity_id}"))
+            country = countries.get(uni.country_id) if uni else None
+            derived = state(r.entity_type, r.entity_id)
+        else:
+            label = f"{r.entity_type} #{r.entity_id}"
+            country = None
+            derived = {"state": None, "reason": None, "supplementary": {}}
+        context[(r.entity_type, r.entity_id)] = {
+            "entity_label": label,
+            "destination": country.name if country else None,
+            "destination_iso2": country.iso2 if country else None,
+            "entity_state": derived.get("state"),
+            "entity_state_reason": derived.get("reason"),
+            "derived_supplementary": derived.get("supplementary") or {},
+        }
+    return context
+
+
+@router.get("/verification/readiness")
+def verification_readiness(user: User = Depends(require_role("DATA_MANAGER"))):
+    """Whether the signed-in account can decide, and why not when it cannot.
+
+    The UI shows this above the queue so a reviewer knows before they click whether the decision
+    would be accepted, and an operator can see the exact blocked prerequisite (MFA not enrolled, a
+    published password, or an insufficient role) without any secret being returned.
+    """
+    return _reviewer_readiness(user)
+
+
 @router.get("/verification/queue")
 def verification_queue(status: Optional[str] = None, entity_type: Optional[str] = None,
                        limit: int = Query(default=50, le=200),
                        db: Session = Depends(get_db),
                        user: User = Depends(require_role("DATA_MANAGER"))):
-    """Field-level provenance records needing attention, newest first."""
+    """Field-level provenance records needing attention, newest first.
+
+    Each item carries what a reviewer needs to decide it without leaving the page: the field and the
+    exact attested value, the source URL and type, the retrieval/verification timestamps, the
+    institution or programme it belongs to and that record's destination, the layer the claim
+    belongs to (institution / admissions / programme / cohort), and the *derived* state of the
+    parent record. ``readiness`` says whether this account may decide at all.
+
+    A reading is never returned here: this endpoint lists evidence, and only the decision routes
+    record a person's judgement.
+    """
     stmt = select(DataVerification).order_by(desc(DataVerification.created_at))
     if status:
         stmt = stmt.where(DataVerification.status == status.upper())
     if entity_type:
         stmt = stmt.where(DataVerification.entity_type == entity_type)
     rows = db.execute(stmt.limit(limit)).scalars().all()
+    context = _entity_context(db, list(rows))
 
     counts = dict(db.execute(
         select(DataVerification.status, func.count()).group_by(DataVerification.status)
     ).all())
-    return {
-        "counts": {k: int(v) for k, v in counts.items()},
-        "total": sum(int(v) for v in counts.values()),
-        "items": [{
+    items = []
+    for r in rows:
+        ctx = context.get((r.entity_type, r.entity_id)) or {}
+        items.append({
             "id": r.id, "entity_type": r.entity_type, "entity_id": r.entity_id,
+            "entity_label": ctx.get("entity_label"),
+            "destination": ctx.get("destination"),
+            "destination_iso2": ctx.get("destination_iso2"),
+            "entity_state": ctx.get("entity_state"),
+            "entity_state_reason": ctx.get("entity_state_reason"),
+            "scope": _claim_scope(r),
             "field_name": r.field_name, "field_value": r.field_value,
             "source_url": r.source_url, "source_type": r.source_type,
             "status": r.status, "verified_by": r.verified_by,
             "retrieved_at": S._dt(r.retrieved_at), "verified_at": S._dt(r.verified_at),
             "review_due_at": S._dt(r.review_due_at),
-            "conflict_with": json.loads(r.conflict_with) if r.conflict_with else None,
-        } for r in rows],
+            "conflict_with": _conflict_payload(r.conflict_with),
+        })
+    return {
+        "counts": {k: int(v) for k, v in counts.items()},
+        "total": sum(int(v) for v in counts.values()),
+        "readiness": _reviewer_readiness(user),
+        "items": items,
     }
 
 
@@ -593,7 +756,7 @@ class WithdrawIn(BaseModel):
 @router.post("/verification/{verification_id}/resolve")
 def verification_resolve(verification_id: int, body: ResolveIn,
                          db: Session = Depends(get_db),
-                         user: User = Depends(require_role("DATA_MANAGER"))):
+                         user: User = Depends(require_reviewer)):
     """Record one field decision, and derive the entity's state from its whole register.
 
     Replaces a handler that accepted any confidence state, stamped the *entity* VERIFIED from a
@@ -626,7 +789,7 @@ def verification_resolve(verification_id: int, body: ResolveIn,
 @router.post("/verification/{verification_id}/withdraw")
 def verification_withdraw(verification_id: int, body: WithdrawIn,
                          db: Session = Depends(get_db),
-                         user: User = Depends(require_role("DATA_MANAGER"))):
+                         user: User = Depends(require_reviewer)):
     """Withdraw a field's evidence without deleting its history (F-2).
 
     This is the replacement for the generic ``DELETE /admin/verifications/{id}``, which no longer
@@ -650,6 +813,45 @@ def verification_withdraw(verification_id: int, body: WithdrawIn,
     _audit(db, user, "WITHDRAW_VERIFICATION", entity_type=record.entity_type,
            entity_id=record.entity_id, field=record.field_name,
            status=result["field_status"], note=body.reason.strip() or None)
+    db.commit()
+    return result
+
+
+class RetireIn(BaseModel):
+    """Retiring a register row that was never evidence. A reason is required; nothing is deleted."""
+
+    reason: str = ""
+    expected_status: Optional[str] = None
+
+
+@router.post("/verification/{verification_id}/retire")
+def verification_retire(verification_id: int, body: RetireIn,
+                        db: Session = Depends(get_db),
+                        user: User = Depends(require_reviewer)):
+    """Take a non-claim out of the register's evidence without deleting it.
+
+    A research batch that records "we found no Bangladesh statement" is writing an *observation*
+    into a register of *claims*. Such a row can never be verified as a fact about the institution,
+    and while it sits at NEEDS_REVIEW it keeps the entity's derived state at NEEDS_REVIEW forever.
+    Retirement says exactly that: the row stays for the audit trail, stops participating in the
+    derivation, and appears in no student-facing evidence. An approved row cannot be retired - use
+    the withdraw route, which keeps it withholding the record.
+    """
+    from app.services import review
+
+    record = db.get(DataVerification, verification_id)
+    if not record:
+        raise HTTPException(404, "verification record not found")
+
+    try:
+        result = review.retire_field(db, record, actor_email=user.email,
+                                     note=body.reason, expected_status=body.expected_status)
+    except review.ReviewError as exc:
+        db.rollback()
+        raise HTTPException(exc.code, str(exc)) from None
+
+    # The service records the audit entry itself (RETIRE_VERIFICATION, with the reason), so the
+    # route does not write a second one for the same decision.
     db.commit()
     return result
 
@@ -684,7 +886,7 @@ class ChangeDecisionIn(BaseModel):
 @router.post("/verification/changes/{change_id}/decide")
 def verification_change_decide(change_id: int, body: ChangeDecisionIn,
                                db: Session = Depends(get_db),
-                               user: User = Depends(require_role("DATA_MANAGER"))):
+                               user: User = Depends(require_reviewer)):
     from app.services import catalogue_changes
 
     change = db.get(catalogue_changes.CatalogueChange, change_id)
@@ -815,3 +1017,156 @@ def go_live_readiness(db: Session = Depends(get_db),
     Returns no secrets - only whether each setting has a value.
     """
     return readiness.report(db)
+
+
+# ===================================================================  admissions cycles (C23)
+class CycleApproveIn(BaseModel):
+    """A reviewer's approval, with optional corrections to the machine's reading."""
+
+    official_label: Optional[str] = None
+    normalized: Optional[str] = None
+    application_opens: Optional[date] = None
+    application_closes: Optional[date] = None
+    cycle_starts: Optional[date] = None
+    cycle_ends: Optional[date] = None
+    published_on: Optional[date] = None
+    historical: bool = False
+    note: str = ""
+    #: The status the reviewer was shown; a stale decision is refused rather than applied.
+    expected_status: Optional[str] = None
+
+
+class CycleNoteIn(BaseModel):
+    note: str = ""
+    expected_status: Optional[str] = None
+
+
+class CycleSupersedeIn(BaseModel):
+    superseded_by_id: int
+    note: str = ""
+
+
+def _cycle_review_call(db: Session, user: User, action: str, fn, *args, **kwargs):
+    from app.services import cycle_review
+
+    try:
+        result = fn(db, *args, **kwargs)
+    except cycle_review.CycleReviewError as exc:
+        db.rollback()
+        raise HTTPException(exc.code, str(exc)) from None
+    _audit(db, user, action, entity_type="admission_cycle", entity_id=result.get("id"),
+           status=result.get("status"), label=result.get("official_label"),
+           note=kwargs.get("note") or None)
+    db.commit()
+    return result
+
+
+@router.get("/admissions/cycles")
+def admissions_cycle_queue(status: str = "CANDIDATE", limit: int = Query(default=100, le=200),
+                           db: Session = Depends(get_db),
+                           user: User = Depends(require_role("DATA_MANAGER"))):
+    """Cycle candidates awaiting review, with the evidence and source each one came from."""
+    from app.services import cycle_review
+
+    return cycle_review.queue(db, status=status, limit=limit)
+
+
+@router.get("/admissions/cycles/institution/{university_id}")
+def admissions_cycles_for_institution(university_id: int, db: Session = Depends(get_db),
+                                      user: User = Depends(require_role("DATA_MANAGER"))):
+    """Every cycle row for one institution - pending, verified, rejected - with its history."""
+    from app.services import admissions, cycle_review
+
+    return {"review": cycle_review.institution(db, university_id),
+            "student_view": admissions.admissions_links(db, university_id)}
+
+
+@router.post("/admissions/cycles/{cycle_id}/approve")
+def admissions_cycle_approve(cycle_id: int, body: CycleApproveIn,
+                             db: Session = Depends(get_db),
+                             user: User = Depends(require_reviewer)):
+    """Approve a cycle, optionally correcting its label or dates. Attributed to the reviewer."""
+    from app.services import cycle_review
+
+    return _cycle_review_call(
+        db, user, "APPROVE_ADMISSION_CYCLE", cycle_review.approve, cycle_id,
+        actor_email=user.email, note=body.note, official_label=body.official_label,
+        normalized=body.normalized, application_opens=body.application_opens,
+        application_closes=body.application_closes, cycle_starts=body.cycle_starts,
+        cycle_ends=body.cycle_ends, published_on=body.published_on, historical=body.historical,
+        expected_status=body.expected_status)
+
+
+@router.post("/admissions/cycles/{cycle_id}/reject")
+def admissions_cycle_reject(cycle_id: int, body: CycleNoteIn,
+                            db: Session = Depends(get_db),
+                            user: User = Depends(require_reviewer)):
+    """Reject a candidate the evidence does not support. The row is kept, not deleted."""
+    from app.services import cycle_review
+
+    return _cycle_review_call(db, user, "REJECT_ADMISSION_CYCLE", cycle_review.reject, cycle_id,
+                              actor_email=user.email, note=body.note)
+
+
+@router.post("/admissions/cycles/{cycle_id}/historical")
+def admissions_cycle_historical(cycle_id: int, body: CycleNoteIn,
+                                db: Session = Depends(get_db),
+                                user: User = Depends(require_reviewer)):
+    """Mark a verified guide historical. It stays retrievable for historical questions."""
+    from app.services import cycle_review
+
+    return _cycle_review_call(db, user, "MARK_CYCLE_HISTORICAL", cycle_review.mark_historical,
+                              cycle_id, actor_email=user.email, note=body.note,
+                              expected_status=body.expected_status)
+
+
+@router.post("/admissions/cycles/{cycle_id}/superseded")
+def admissions_cycle_superseded(cycle_id: int, body: CycleSupersedeIn,
+                                db: Session = Depends(get_db),
+                                user: User = Depends(require_reviewer)):
+    """Point an older guide at the newer verified cycle that replaced it."""
+    from app.services import cycle_review
+
+    return _cycle_review_call(db, user, "MARK_CYCLE_SUPERSEDED", cycle_review.mark_superseded,
+                              cycle_id, superseded_by_id=body.superseded_by_id,
+                              actor_email=user.email, note=body.note)
+
+
+@router.post("/admissions/cycles/{cycle_id}/reverify")
+def admissions_cycle_reverify(cycle_id: int, body: CycleNoteIn,
+                              db: Session = Depends(get_db),
+                              user: User = Depends(require_reviewer)):
+    """Send a verified cycle back to the queue for another look at the official source."""
+    from app.services import cycle_review
+
+    return _cycle_review_call(db, user, "REQUEST_CYCLE_REVERIFICATION",
+                              cycle_review.request_reverification, cycle_id,
+                              actor_email=user.email, note=body.note)
+
+
+@router.get("/admissions/monitor")
+def admissions_monitor_status(db: Session = Depends(get_db),
+                              user: User = Depends(require_role("DATA_MANAGER"))):
+    """Monitoring state: registered sources, pending candidates, the last job and its cursor."""
+    from app.services import monitor
+
+    return monitor.summary(db)
+
+
+@router.post("/admissions/monitor/run")
+def admissions_monitor_run(limit: int = Query(default=5, ge=1, le=25),
+                           discover: bool = False,
+                           db: Session = Depends(get_db),
+                           user: User = Depends(require_role("DATA_MANAGER"))):
+    """Run one bounded monitoring pass now, without waiting for the schedule.
+
+    The pass stops after ``limit`` sources and leaves a durable cursor, so this is safe to trigger
+    from a free-tier instance that may be asleep when the schedule would have fired.
+    """
+    from app.services import monitor
+
+    result = monitor.run_monitor(db, limit=limit, allow_discovery=discover)
+    _audit(db, user, "RUN_ADMISSIONS_MONITOR", limit=limit, discover=discover,
+           status=result.get("status"), checked=result.get("checked"))
+    db.commit()
+    return result

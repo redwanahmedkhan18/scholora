@@ -527,6 +527,10 @@ lightning_logs/
 checkpoints/
 models/
 model_cache/
+# ...but not the application's own ORM package: `models/` above is for downloaded model weights and
+# was silently excluding new files in backend/app/models/ (found in Campaign 23, where a new model
+# module would have been left out of the commit while being imported by models/__init__.py).
+!backend/app/models/
 
 # Hugging Face cache
 .cache/huggingface/

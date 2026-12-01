@@ -3,7 +3,19 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { apiOrNull } from "@/lib/api";
 import { LEVEL_LABEL, dateLabel } from "@/lib/format";
+import {
+  ADMISSIONS_LEVELS,
+  CYCLE_UNCONFIRMED,
+  admissionsByLevel,
+  admissionsCoverage,
+  admissionsHost,
+  currentCycle,
+  cycleHeading,
+  cyclePhase,
+  previousCycles,
+} from "@/lib/admissions";
 import { ShortlistButton } from "@/components/site-chrome";
+import { bangladeshLabel, isBangladeshWarning, type BangladeshEligibility } from "@/lib/bangladesh";
 import {
   Breadcrumbs, Disclaimer, FacultyCard, Grid, ProgramCard, ScholarshipCard,
   Section, SourceNote, StoryCard,
@@ -37,6 +49,12 @@ export default async function UniversityPage({ params }: Props) {
   const data = await apiOrNull<Dict>(`/universities/${slug}`, 300);
   if (!data) notFound();
   const u = data.university;
+  // Verified admissions pages by level; a level with no verified page stays empty (Campaign 20).
+  const byLevel = admissionsByLevel(u.admissions_links);
+  // What a student may conclude about admissions here: verified routes, identity only, withheld.
+  // Computed from the verified links *and* the record's own provenance, so a green badge never
+  // stands in for evidence (Campaign 27).
+  const coverage = admissionsCoverage(u.admissions_links, u.provenance);
 
   const ld = {
     "@context": "https://schema.org",
@@ -64,7 +82,8 @@ export default async function UniversityPage({ params }: Props) {
           <div className="mt-4 flex flex-wrap items-start justify-between gap-5">
             <div className="max-w-3xl">
               <p className="text-xs font-semibold uppercase tracking-[0.18em] text-accent-400">
-                {u.country?.flag_emoji} {u.city} · {String(u.institution_type ?? "").toLowerCase()} institution
+                {u.country?.flag_emoji} {u.city}
+                {u.institution_type ? ` · ${String(u.institution_type).toLowerCase()} institution` : ""}
               </p>
               <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">{u.name}</h1>
               <p className="mt-3 text-sm leading-relaxed text-brand-100">{u.overview}</p>
@@ -227,6 +246,84 @@ export default async function UniversityPage({ params }: Props) {
               </div>
             </div>
 
+            <div className="card p-6">
+              <h2 className="text-base font-bold text-slate-900">
+                Admissions for international students
+              </h2>
+              <p className="mt-1 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                {coverage.label}
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-slate-600">{coverage.detail}</p>
+              <BangladeshEligibilityNote value={u.bangladesh_eligibility} />
+              <ul className="mt-3 space-y-3 text-sm">
+                {ADMISSIONS_LEVELS.map(({ level, label }) => {
+                  const link = byLevel[level];
+                  // Only a cycle a reviewer approved is shown. Without one the row says so, rather
+                  // than presenting the current year as if the university had published it.
+                  const cycle = currentCycle(link ?? null);
+                  const earlier = previousCycles(link ?? null);
+                  return (
+                    <li key={level} className="space-y-1">
+                      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                        <span className="w-56 shrink-0 text-slate-500">{label}</span>
+                        {link ? (
+                          <a
+                            href={link.url}
+                            target="_blank"
+                            rel="noopener noreferrer nofollow"
+                            className="font-semibold text-brand-800 underline underline-offset-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+                          >
+                            {admissionsHost(link.url)} ↗
+                            <span className="sr-only"> (official page, opens in a new tab)</span>
+                          </a>
+                        ) : (
+                          <span className="text-slate-500">
+                            No separately verified page is currently available.
+                          </span>
+                        )}
+                      </div>
+                      {link && (
+                        <p className="text-xs text-slate-600 sm:pl-56">
+                          <span className="font-medium text-slate-700">
+                            {cycle ? cycleHeading(cycle) : CYCLE_UNCONFIRMED}
+                          </span>
+                          {cycle ? ` — ${cyclePhase(cycle)}.` : ""}
+                        </p>
+                      )}
+                      {link?.needs_revalidation && (
+                        <p className="text-xs text-amber-700 sm:pl-56">
+                          This official page has changed since we verified it, so details may differ
+                          from our record. Confirm them on the university&apos;s page before applying.
+                        </p>
+                      )}
+                      {earlier.length > 0 && (
+                        <p className="text-xs text-slate-500 sm:pl-56">
+                          Earlier verified cycles:{" "}
+                          {earlier
+                            .slice(0, 4)
+                            .map((old) =>
+                              old.superseded_by
+                                ? `${old.label} (superseded by ${old.superseded_by})`
+                                : old.lifecycle === "HISTORICAL"
+                                  ? `${old.label} (historical)`
+                                  : old.label,
+                            )
+                            .join(", ")}
+                          .
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              <p className="mt-3 text-xs text-slate-500">
+                Only pages verified against the university&apos;s own website are listed. A level
+                with no verified page is left empty rather than pointed at an unrelated page. A
+                cycle is shown only when it was confirmed against the institution&apos;s own
+                published wording; an unconfirmed cycle is not inferred from the current year.
+              </p>
+            </div>
+
             {u.accommodation && (
               <div className="card p-6">
                 <h2 className="text-base font-bold text-slate-900">Accommodation & campus life</h2>
@@ -274,5 +371,50 @@ export default async function UniversityPage({ params }: Props) {
         Record last verified {dateLabel(u.provenance?.verified_at)}.
       </div>
     </>
+  );
+}
+
+/**
+ * Bangladesh-specific eligibility (Campaign 24).
+ *
+ * Rendered from the server's status and provenance. A verified statement links its own source; an
+ * unverified one says so plainly, because a student who reads "international admissions open" as
+ * "HSC accepted" is exactly the harm this block exists to prevent.
+ */
+function BangladeshEligibilityNote({ value }: { value?: BangladeshEligibility | null }) {
+  if (!value) return null;
+  const warning = isBangladeshWarning(value);
+  return (
+    <div
+      className={`mt-3 rounded-lg border px-3 py-2 text-xs ${
+        warning
+          ? "border-amber-200 bg-amber-50 text-amber-900"
+          : "border-emerald-200 bg-emerald-50 text-emerald-900"
+      }`}
+    >
+      <p className="font-semibold">For applicants from Bangladesh</p>
+      <p className="mt-1">{bangladeshLabel(value)}</p>
+      {value.verified && value.source_url && (
+        <p className="mt-1">
+          <a
+            href={value.source_url}
+            target="_blank"
+            rel="noopener noreferrer nofollow"
+            className="font-medium underline underline-offset-2"
+          >
+            Official statement ↗
+          </a>
+        </p>
+      )}
+      {(value.programme_overrides ?? []).length > 0 && (
+        <ul className="mt-1 list-disc space-y-0.5 pl-4">
+          {value.programme_overrides!.map((item) => (
+            <li key={item.programme.id}>
+              {item.programme.name}: {bangladeshLabel(item)}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }

@@ -5,6 +5,7 @@ seeded with the same data the real app ships with, so tests exercise realistic r
 """
 from __future__ import annotations
 
+import base64
 import os
 import tempfile
 from pathlib import Path
@@ -101,6 +102,16 @@ def _record_outcome(report) -> None:
 
 TMP_DIR = Path(tempfile.mkdtemp(prefix="scholara-tests-"))
 DB_PATH = TMP_DIR / "test.db"
+
+# Every run creates a fresh scratch directory, and nothing removed it: 507 leftovers on the dev
+# machine had filled the tmpfs, at which point SQLite fails with "database or disk is full" and the
+# symptom looks like a broken test rather than a full disk. The directory is removed at exit unless
+# SCHOLARA_KEEP_TEST_TMP=1 asks to keep it for a post-mortem.
+if not os.environ.get("SCHOLARA_KEEP_TEST_TMP"):
+    import atexit
+    import shutil
+
+    atexit.register(shutil.rmtree, TMP_DIR, True)
 
 # Must be set before app.core.config is first imported.
 #
@@ -239,6 +250,68 @@ def admin_token(client, api) -> str:
 @pytest.fixture(scope="session")
 def auth(admin_token) -> dict[str, str]:
     return {"Authorization": f"Bearer {admin_token}"}
+
+
+REVIEWER_EMAIL = "reviewer@scholara.test"
+# Generated per test session: no credential or authenticator seed is committed to the repository.
+REVIEWER_PASSWORD = "Rv-" + base64.urlsafe_b64encode(os.urandom(18)).decode() + "9!"
+REVIEWER_MFA_SECRET = base64.b32encode(os.urandom(20)).decode().rstrip("=")
+
+
+@pytest.fixture(scope="session")
+def reviewer_token(client, api) -> str:
+    """A reviewer who may actually *decide* a claim (Campaign 26).
+
+    Deliberately not the seeded ADMIN: its password is published in the repository, and the approval
+    endpoints refuse a published credential whatever the role. This account exists only in the test
+    database, has a password that is not in the source, and has an enrolled second factor - which is
+    exactly the account a real DATA_MANAGER would be.
+    """
+    from datetime import datetime, timezone
+
+    from app.core.database import SessionLocal
+    from app.core.mfa import current_code
+    from app.core.security import hash_password
+    from app.models.crm import User
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.email == REVIEWER_EMAIL).first()
+        if user is None:
+            user = User(email=REVIEWER_EMAIL, full_name="Review Fixture Reviewer",
+                        role="DATA_MANAGER", password_hash=hash_password(REVIEWER_PASSWORD),
+                        is_active=True, mfa_secret=REVIEWER_MFA_SECRET,
+                        mfa_confirmed_at=datetime.now(timezone.utc))
+            db.add(user)
+        else:
+            user.password_hash = hash_password(REVIEWER_PASSWORD)
+            user.role = "DATA_MANAGER"
+            user.is_active = True
+            user.mfa_secret = REVIEWER_MFA_SECRET
+            user.mfa_confirmed_at = datetime.now(timezone.utc)
+        db.commit()
+    finally:
+        db.close()
+
+    res = client.post(f"{api}/admin/auth/login",
+                      json={"email": REVIEWER_EMAIL, "password": REVIEWER_PASSWORD})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    if body.get("mfa_required"):
+        res = client.post(f"{api}/admin/auth/mfa/challenge",
+                          json={"challenge_token": body["challenge_token"],
+                                "code": current_code(REVIEWER_MFA_SECRET)})
+        assert res.status_code == 200, res.text
+        body = res.json()
+    token = body.get("access_token")
+    assert token, body
+    return token
+
+
+@pytest.fixture(scope="session")
+def reviewer_auth(reviewer_token) -> dict[str, str]:
+    """Headers for a decision that the application will accept as a real review."""
+    return {"Authorization": f"Bearer {reviewer_token}"}
 
 
 @pytest.fixture(scope="session")

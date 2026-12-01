@@ -331,3 +331,20 @@ def deployment_summary() -> Dict[str, Any]:
         "evaluated_at": datetime.now(timezone.utc).isoformat(),
         "stale_after": (datetime.now(timezone.utc) - timedelta(days=int(settings.policy_max_age_days or 0))).isoformat(),
     }
+
+def verified_field_values(db, field_name: str, entity_type: str = "university") -> dict[int, str]:
+    """Entity ids whose ``field_name`` has an active VERIFIED claim, with the claimed value.
+
+    Some model columns carry a default (``institution_type`` defaults to "PUBLIC"), so a row can
+    hold a value that no source ever stated. Anything that renders or indexes such a value must ask
+    this question first: a default is not provenance (Campaign 19).
+    """
+    from app.models.crm import DataVerification
+
+    rows = (db.query(DataVerification)
+            .filter(DataVerification.entity_type == entity_type,
+                    DataVerification.field_name == field_name,
+                    DataVerification.status == "VERIFIED")
+            .all())
+    return {r.entity_id: (r.field_value or "") for r in rows}
+

@@ -64,6 +64,17 @@ FIELD_STATUSES = ("VERIFIED", "NEEDS_REVIEW", "OUTDATED", "CONFLICTING")
 #: the derivation - which is the point of giving withdrawal a state instead of deleting the row.
 WITHDRAWN = "WITHDRAWN"
 
+#: A row that was never evidence in the first place.
+#:
+#: ``WITHDRAWN`` means "this evidence existed and is retracted" - a live disagreement with whatever
+#: the row attested, which must keep withholding the entity. ``RETIRED`` means the opposite: the row
+#: recorded an *observation* rather than a claim about the institution (a research batch writing
+#: "we found no Bangladesh statement" is the case that produced this state), so there is nothing to
+#: agree or disagree with. History is kept, the row is excluded from the derivation and from
+#: student-facing evidence, and the reason is mandatory. A row that was ever approved cannot be
+#: retired: that would erase an approval, which is what withdrawal is for.
+RETIRED = "RETIRED"
+
 #: Width of the evidence column before it was widened to ``Text`` (C2-10). Rows written under the
 #: old schema hold a *prefix* of the value they attest, so a recorded value of exactly this length
 #: that is a prefix of a longer stored value cannot be compared - the remainder exists nowhere.
@@ -86,6 +97,32 @@ WITHHELD_REASONS: Dict[str, str] = {
                           "not proof the original was longer",
     "record_missing": "the record this evidence belongs to no longer exists",
 }
+
+#: Fields that describe a *conditional fact about one applicant cohort or one programme*, rather
+#: than what the institution is or where its admissions pages are.
+#:
+#: The distinction is the whole of Campaign 27's first defect. A row saying "we have not verified
+#: whether a Bangladeshi applicant is eligible here" is a statement about *our knowledge of a
+#: cohort*, not about the institution: it is registered so the answer can be computed and audited,
+#: and `bangladesh.eligibility()` already ignores anything that is not VERIFIED. But the derivation
+#: above treats every registered row as evidence the institution cannot be described without - so an
+#: unsourced absence-of-knowledge row withheld thirteen Japanese institutions from students who only
+#: wanted to know where to apply.
+#:
+#: So a supplementary field is derived separately: an undecided row about a cohort never withholds
+#: identity, admissions pages or cycles, and it can never promote anything either, because promotion
+#: still requires every *core* field to be VERIFIED and the supplementary state never counts towards
+#: that. The two questions - "can we describe this institution?" and "do we know this applicant's
+#: eligibility?" - are answered by different facts and are now derived independently.
+SUPPLEMENTARY_FIELDS = frozenset({
+    "bangladesh_eligibility",
+    "admission_constraints",
+})
+
+
+def is_supplementary(field_name: Optional[str]) -> bool:
+    """Whether a field is a cohort/programme condition rather than institution identity or access."""
+    return (field_name or "").strip().lower() in SUPPLEMENTARY_FIELDS
 
 #: The supported recovery for the two evidence-level withholdings. Both are actions a reviewer
 #: already has: register the field again from the current source, then decide that claim. A new
@@ -174,8 +211,24 @@ def explain_entity_state(db: Session, entity_type: str, entity_id: int) -> Dict[
     if not rows:
         return _derivation("NEEDS_REVIEW", "no_register")
     current: dict[str, DataVerification] = {}
+    supplementary: dict[str, DataVerification] = {}
     for row in rows:
-        current[(row.field_name or "").strip().lower()] = row
+        field = (row.field_name or "").strip().lower()
+        # A retired row records an observation, not evidence: the field's real state is whatever the
+        # newest *non-retired* row says, and a field with only retired rows has no claim at all.
+        if _entity_state(row) == RETIRED:
+            current.pop(field, None)
+            supplementary.pop(field, None)
+            continue
+        # A cohort condition is derived on its own axis: it can withhold the *eligibility answer*
+        # (which `bangladesh.eligibility()` already refuses to give without a VERIFIED claim) but it
+        # cannot withhold the institution, and it can never contribute to promotion.
+        if is_supplementary(field):
+            supplementary[field] = row
+            continue
+        current[field] = row
+    if not current:
+        return _derivation("NEEDS_REVIEW", "no_register")
     states = {_entity_state(r) for r in current.values()}
     if "CONFLICTING" in states:
         return _derivation("CONFLICTING", "conflicting")
@@ -184,13 +237,25 @@ def explain_entity_state(db: Session, entity_type: str, entity_id: int) -> Dict[
             return _derivation("NEEDS_REVIEW", "pending_change")
         verdict = _evidence_verdict(db, entity_type, entity_id, list(current.values()))
         if not verdict["ok"]:
-            return _derivation("NEEDS_REVIEW", verdict["reason"], verdict["fields"])
-        return _derivation("VERIFIED", None)
+            derivation = _derivation("NEEDS_REVIEW", verdict["reason"], verdict["fields"])
+        else:
+            derivation = _derivation("VERIFIED", None)
+        derivation["supplementary"] = _supplementary_state(supplementary)
+        return derivation
     if states == {"OUTDATED"}:
-        return _derivation("OUTDATED", "outdated")
+        derivation = _derivation("OUTDATED", "outdated")
+        derivation["supplementary"] = _supplementary_state(supplementary)
+        return derivation
     unverified = [(r.field_name or "").strip() for r in current.values()
                   if _entity_state(r) != "VERIFIED"]
-    return _derivation("NEEDS_REVIEW", "fields_not_verified", unverified)
+    derivation = _derivation("NEEDS_REVIEW", "fields_not_verified", unverified)
+    derivation["supplementary"] = _supplementary_state(supplementary)
+    return derivation
+
+
+def _supplementary_state(rows: dict[str, DataVerification]) -> Dict[str, str]:
+    """The state of each cohort-condition field, reported beside - never inside - the entity state."""
+    return {field: _entity_state(row) for field, row in sorted(rows.items())}
 
 
 def _derivation(state: str, reason: Optional[str],
@@ -383,6 +448,13 @@ def resolve_field(db: Session, record: DataVerification, *, status: str, actor_e
     if new_status == "VERIFIED" and _same_day_reversal(db, record):
         raise ReviewError("this field was verified today; a second confirmation adds nothing")
 
+    # A certification without a named reviewer is not a certification: the stamp is what an auditor
+    # reads months later, and "verified_by: ''" cannot be questioned by anybody. The HTTP boundary
+    # already guarantees a session identity, so this only bites an internal caller that tried to
+    # approve anonymously (Campaign 26, independence of the service layer).
+    if new_status == "VERIFIED" and not (actor_email or "").strip():
+        raise ReviewError("a verified decision must name the reviewer who made it")
+
     previous_status = (record.status or "").upper()
     now = datetime.now(timezone.utc)
     values: Dict[str, Any] = {"status": new_status}
@@ -419,6 +491,8 @@ def resolve_field(db: Session, record: DataVerification, *, status: str, actor_e
     db.refresh(record)
 
     derived = refresh_entity_state(db, record.entity_type, record.entity_id, actor_email)
+    if derived == "VERIFIED":
+        _backfill_entity_provenance(db, record)
     return {"field_id": record.id, "field_status": record.status,
             "previous_field_status": previous_status,
             "entity_status": derived, "entity_type": record.entity_type,
@@ -426,6 +500,36 @@ def resolve_field(db: Session, record: DataVerification, *, status: str, actor_e
             # Why the record is still withheld, if it is (C2-10): approving every field and being
             # handed NEEDS_REVIEW with no explanation is a dead end with nothing to act on.
             "derivation": explain_entity_state(db, record.entity_type, record.entity_id)}
+
+
+def _backfill_entity_provenance(db: Session, record: DataVerification) -> None:
+    """Give a newly certified entity the provenance of the claim that certified it.
+
+    A programme record created by an import carries a source URL; one that became presentable only
+    through a reviewed claim did not, so ``verification_policy.evaluate`` answered REASON_NO_SOURCE
+    and a student-facing query abstained even though the register derived VERIFIED. The evidence being
+    certified *is* the provenance, so the entity inherits it - and only then, and only where it has
+    none: an existing source is never overwritten by a later claim (that would rewrite history for a
+    record whose other fields were verified from a different page).
+    """
+    model = ENTITY_MODELS.get((record.entity_type or "").lower())
+    if model is None:
+        return
+    entity = db.get(model, record.entity_id)
+    if entity is None or not hasattr(entity, "source_url"):
+        return
+    if (getattr(entity, "source_url", "") or "").strip():
+        return
+    if not (record.source_url or "").strip():
+        return
+    values = {"source_url": record.source_url,
+              "source_type": record.source_type,
+              "retrieved_at": record.retrieved_at}
+    if hasattr(model, "verified_at"):
+        values["verified_at"] = record.verified_at
+    db.execute(update(model).where(model.id == record.entity_id).values(**values)
+               .execution_options(synchronize_session=False))
+    db.expire(entity)
 
 
 def _same_day_reversal(db: Session, record: DataVerification) -> bool:
@@ -468,7 +572,7 @@ def _apply_entity_state(db: Session, entity_type: str, entity_id: int, state: st
             .where(
                 DataVerification.entity_type == entity_type,
                 DataVerification.entity_id == entity_id,
-                func.upper(DataVerification.status) != "VERIFIED",
+                func.upper(DataVerification.status).notin_(("VERIFIED", RETIRED)),
                 # Nothing later in the register for the same field: this row is that field's
                 # current state.
                 ~exists().where(
@@ -529,6 +633,77 @@ def _apply_entity_state(db: Session, entity_type: str, entity_id: int, state: st
         .execution_options(synchronize_session=False)
     )
     db.expire(entity)
+
+
+def retire_field(db: Session, record: DataVerification, *, actor_email: str, note: str,
+                 expected_status: Optional[str] = None) -> Dict[str, Any]:
+    """Retire a register row that never was evidence, keeping it on the record.
+
+    Unlike :func:`withdraw_field`, this is not a judgement about a claim - it says the row should
+    never have been a claim. The distinction matters because a withdrawn row keeps withholding the
+    entity (its evidence is retracted) while a retired row stops participating in the derivation
+    (it never participated in the first place). Neither can delete history, and an approved row can
+    be withdrawn but never retired, so no approval can be erased by calling this.
+    """
+    reason = (note or "").strip()
+    if not reason:
+        raise ReviewError("a reason is required to retire a claim")
+
+    previous_status = _entity_state(record)
+    if previous_status == RETIRED:
+        raise ReviewError("this claim has already been retired", code=409)
+    if previous_status == "VERIFIED":
+        raise ReviewError(
+            "this field was approved; withdraw it with a reason instead of retiring it", code=409)
+    if expected_status is not None and previous_status != expected_status.upper():
+        raise ReviewError(
+            f"this field changed while you were reviewing it (now {previous_status})", code=409)
+
+    # What the *register* said before this row stopped counting. Comparing against the entity's
+    # ``confidence`` column instead - which is what this did until Campaign 27 - conflates two
+    # different questions: the column is a stored copy that can lag the derivation (a rule change, or
+    # a row written by an import that never refreshed it), while the guard exists to answer "does
+    # dropping this row change the answer?". With a supplementary row the right answer is "no", and a
+    # stale column made it read "yes", refusing a retirement that promoted nothing.
+    before_state = explain_entity_state(db, record.entity_type, record.entity_id)["state"]
+
+    db.execute(
+        update(DataVerification)
+        .where(DataVerification.id == record.id, DataVerification.status == previous_status)
+        .values(status=RETIRED, verified_at=None, verified_by=None)
+        .execution_options(synchronize_session=False))
+    # The reason is recorded here, in the service, not only by the HTTP caller: a retirement performed
+    # by a script (the Campaign 24 absence rows were) would otherwise leave no trace of who retired
+    # what or why, which is the failing this whole module exists to prevent.
+    from app.models.crm import AuditLog
+
+    db.add(AuditLog(actor_email=actor_email[:200], action="RETIRE_VERIFICATION",
+                    entity_type=record.entity_type, entity_id=record.entity_id,
+                    detail={"field": record.field_name, "note": reason,
+                            "previous_status": previous_status}))
+    db.expire(record)
+    db.refresh(record)
+
+    # Retirement removes an observation, so it must never *add* trust: if dropping this row is what
+    # would make the register derive VERIFIED, the record stays withheld. "A missing row is not an
+    # approval" (recompute_entity_confidence) applies to a row that stops counting exactly as it
+    # applies to one that never existed; a reviewer who wants the entity verified must approve the
+    # fields that actually carry its evidence.
+    model = ENTITY_MODELS.get(record.entity_type)
+    derived = recompute_entity_confidence(db, record.entity_type, record.entity_id)
+    promoted_by_absence = derived == "VERIFIED" and (before_state or "").upper() != "VERIFIED"
+    if promoted_by_absence:
+        derived = "NEEDS_REVIEW"
+    # Lock the entity, then write the *guarded* state. ``refresh_entity_state`` would re-derive and
+    # discard the guard, which is how the promotion happened the first time.
+    if model is not None:
+        db.execute(select(model.id).where(model.id == record.entity_id).with_for_update())
+    _apply_entity_state(db, record.entity_type, record.entity_id, derived, actor_email)
+    return {"field_id": record.id, "field_status": record.status,
+            "previous_field_status": previous_status, "entity_status": derived,
+            "promoted_by_absence": promoted_by_absence,
+            "entity_type": record.entity_type, "entity_id": record.entity_id,
+            "derivation": explain_entity_state(db, record.entity_type, record.entity_id)}
 
 
 def withdraw_field(db: Session, record: DataVerification, *, actor_email: str, note: str,

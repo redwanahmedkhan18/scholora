@@ -300,7 +300,9 @@ def _provenance_of(obj: Any) -> Optional[str]:
     return "DEMO" if any(m in haystack for m in policy.DEMO_MARKERS) else None
 
 
-def _chunk_for(entity_type: str, obj: Any) -> Optional[dict[str, Any]]:
+def _chunk_for(entity_type: str, obj: Any, typed_ids: Optional[set[int]] = None,
+               cycles_by_entity: Optional[Dict[int, list[dict[str, Any]]]] = None
+               ) -> Optional[dict[str, Any]]:
     """Flatten one record into a retrievable passage. Only published facts go in."""
     if entity_type == "program":
         req = getattr(obj, "requirement", None)
@@ -334,12 +336,33 @@ def _chunk_for(entity_type: str, obj: Any) -> Optional[dict[str, Any]]:
     if entity_type == "university":
         parts = [
             f"{obj.name} is located in {obj.city or ''}, {obj.country.name if obj.country else ''}.",
-            f"Institution type: {obj.institution_type}." if obj.institution_type else "",
+            # A column default is not evidence: the type is written into the corpus - and can be
+            # quoted back to a student - only when a VERIFIED claim backs it (Campaign 19).
+            f"Institution type: {obj.institution_type}."
+            if obj.institution_type and (typed_ids is None or obj.id in typed_ids) else "",
             f"Established {obj.established_year}." if obj.established_year else "",
             obj.overview or "",
             f"Accreditation: {obj.accreditation}" if obj.accreditation else "",
             f"Official website: {obj.website}" if obj.website else "",
         ]
+        # A cycle passage is written only for an *approved* cycle (Campaign 23). A machine
+        # candidate stays out of the corpus entirely: being indexed is not a verification, so an
+        # unverified year can never be quoted back to a student through retrieval.
+        for cycle in (cycles_by_entity or {}).get(obj.id, [])[:6]:
+            label = cycle.get("label") or ""
+            if not label:
+                continue
+            source = cycle.get("page_url") or cycle.get("source_url") or ""
+            if (cycle.get("lifecycle") or "").upper() == "HISTORICAL":
+                parts.append(f"Historical admissions guide: {label} ({cycle.get('level', 'general')}"
+                             f" admissions, verified source {source}).")
+            else:
+                parts.append(f"Verified admissions cycle: {label} ({cycle.get('level', 'general')}"
+                             f" admissions, application guide at {source}).")
+            if cycle.get("application_opens") or cycle.get("application_closes"):
+                parts.append(f"Application window published by the university: "
+                             f"{cycle.get('application_opens') or 'not stated'} to "
+                             f"{cycle.get('application_closes') or 'not stated'}.")
         return {
             "title": obj.name,
             "content": " ".join(p for p in parts if p),
@@ -432,93 +455,150 @@ SOURCES: list[tuple[str, type[SourceInstance]]] = [
 
 
 def rebuild_index(db: Session, embed: bool = True) -> dict[str, Any]:
-    """Drop and rebuild the retrieval corpus. Safe to run repeatedly."""
-    db.query(KnowledgeChunk).delete()
+    """Rebuild the retrieval corpus from the published catalogue.
+
+    Two things this function guarantees, both learned the hard way (Campaign 14/15):
+
+    * **Availability is decided at read time, in one place.** ``retrieval.search`` applies
+      ``verification_policy.evaluate_record`` to every candidate before it can reach a ranking,
+      a citation or the model's context, and each chunk carries the record's confidence and DEMO
+      provenance so that gate can reject it. Indexing therefore keeps every published row (an
+      operator must be able to see that a record exists but is not yet verified) and does not
+      keep a second, drifting copy of the eligibility rule.
+
+    * **A failed rebuild keeps the previous index.** The delete and the inserts share one
+      transaction that is rolled back on error, so a provider outage or a bad row cannot leave
+      students with an empty corpus while the old one was already gone.
+    """
     counts: dict[str, Any] = {}
+    excluded: Dict[str, int] = {}
+    excluded_examples: list[str] = []
+    cycles_indexed = 0
 
-    for entity_type, model in SOURCES:
-        rows = cast(list[SourceInstance], list(db.scalars(select(model))))
-        made = 0
-        for obj in rows:
-            if entity_type == "program" and not getattr(obj, "is_published", True):
-                continue
-            payload = _chunk_for(entity_type, obj)
-            if not payload or not payload["content"].strip():
-                continue
-            payload["provenance"] = _provenance_of(obj)
-            vector = lexical_vector(f"{payload['title']} {payload['content']}")
-            chunk = KnowledgeChunk(
-                entity_type=entity_type,
-                entity_id=obj.id,
-                slug=payload["slug"],
-                title=payload["title"],
-                content=payload["content"][:4000],
-                url_path=payload["url_path"],
-                source_url=payload["source_url"],
-                source_type=payload["source_type"],
-                verified_at=payload["verified_at"],
-                confidence=payload["confidence"],
-                provenance=payload.get("provenance"),
-                token_count=sum(vector.values()),
-                lexical_vector=vector,
-                embedding=[],
-            )
+    try:
+        staged: list[KnowledgeChunk] = []
+
+        # Verified institutional-type claims, resolved once per rebuild (Campaign 19): a column
+        # default must never become quotable corpus text.
+        typed_ids = set(policy.verified_field_values(db, "institution_type"))
+
+        # Approved admissions cycles per institution (Campaign 23). Built once, from the same
+        # verified-claim register the API reads, so the corpus cannot advertise a cycle the API
+        # would not show - and a candidate cycle is never here at all.
+        from app.services import admissions as admissions_service
+
+        cycles_by_entity: Dict[int, list[dict[str, Any]]] = {}
+        for chunk_source in db.scalars(select(University)):
+            approved = admissions_service.institution_cycles(db, chunk_source.id)
+            if approved:
+                cycles_by_entity[chunk_source.id] = approved
+                cycles_indexed += len(approved)
+
+        for entity_type, model in SOURCES:
+            rows = cast(list[SourceInstance], list(db.scalars(select(model))))
+            made = 0
+            for obj in rows:
+                if entity_type == "program" and not getattr(obj, "is_published", True):
+                    excluded["not_published"] = excluded.get("not_published", 0) + 1
+                    continue
+                # Whether a passage may be *served* is decided at read time by
+                # ``retrieval.search`` -> ``verification_policy.evaluate_record``, which is the
+                # single gate for every answer path. Indexing does not duplicate that decision:
+                # each chunk carries the record's confidence and DEMO provenance so the gate can
+                # reject it, and an unverified row here is invisible to students by construction.
+                payload = _chunk_for(entity_type, obj, typed_ids, cycles_by_entity)
+                if not payload or not payload["content"].strip():
+                    excluded["no_indexable_content"] = excluded.get("no_indexable_content", 0) + 1
+                    continue
+                payload["provenance"] = _provenance_of(obj)
+                vector = lexical_vector(f"{payload['title']} {payload['content']}")
+                staged.append(KnowledgeChunk(
+                    entity_type=entity_type,
+                    entity_id=obj.id,
+                    slug=payload["slug"],
+                    title=payload["title"],
+                    content=payload["content"][:4000],
+                    url_path=payload["url_path"],
+                    source_url=payload["source_url"],
+                    source_type=payload["source_type"],
+                    verified_at=payload["verified_at"],
+                    confidence=payload["confidence"],
+                    provenance=payload.get("provenance"),
+                    token_count=sum(vector.values()),
+                    lexical_vector=vector,
+                    embedding=[],
+                ))
+                made += 1
+            counts[entity_type] = made
+
+        # Swap only after every source row has been evaluated: nothing is deleted until the
+        # replacement set is known to be valid.
+        db.query(KnowledgeChunk).delete()
+        for chunk in staged:
             db.add(chunk)
-            made += 1
-        counts[entity_type] = made
-
-    db.flush()
-
-    # ---- dense vectors --------------------------------------------------
-    # Always populated: with no API key this uses the local hashing vectoriser, so the
-    # pgvector path is exercised identically. Batched to keep hosted calls cheap.
-    written = 0
-    if embed:
-        pending = list(db.scalars(select(KnowledgeChunk)))
-
-        # Fit the local semantic model on this corpus before embedding anything. It has
-        # to happen here and only here: queries transform against a frozen model, and a
-        # refit between indexing and querying would put stored vectors and query vectors
-        # in different spaces, making every similarity score meaningless. Skipped
-        # entirely when a hosted provider is configured, since then it is unused.
-        if not E.hosted_available():
-            corpus = [f"{c.title}\n{c.content}" for c in pending]
-            fingerprint = local_semantic.fit(corpus, E.dim())
-            if fingerprint:
-                log.info("local semantic model fitted for this corpus: %s", fingerprint)
-
-        batch_size = 64
-        for start in range(0, len(pending), batch_size):
-            batch = pending[start:start + batch_size]
-            vectors = E.embed_texts([f"{c.title}\n{c.content}" for c in batch])
-            model_name = E.active_model_name()
-            vector_width = E.dim()
-            for chunk_row, embedding in zip(batch, vectors, strict=False):
-                if not embedding:
-                    continue
-                chunk_row.embedding = embedding
-                # Stamp what produced it, so a later provider change is visible as drift
-                # rather than silently mixing incomparable vectors in one index.
-                chunk_row.embedding_model = model_name
-                chunk_row.embedding_dim = vector_width
-                written += 1
         db.flush()
-        if _is_postgres(db) and written:
-            # Mirror into the pgvector column the HNSW index is built on.
-            for chunk_row in pending:
-                if not chunk_row.embedding:
-                    continue
-                db.execute(
-                    text("UPDATE knowledge_chunks SET embedding_vec = CAST(:v AS vector) WHERE id = :i"),
-                    {"v": str(list(chunk_row.embedding)), "i": chunk_row.id},
-                )
 
-    db.commit()
+        # ---- dense vectors ------------------------------------------------
+        # Always populated: with no API key this uses the local hashing vectoriser, so the
+        # pgvector path is exercised identically. Batched to keep hosted calls cheap.
+        written = 0
+        if embed:
+            pending = list(db.scalars(select(KnowledgeChunk)))
+
+            # Fit the local semantic model on this corpus before embedding anything. It has
+            # to happen here and only here: queries transform against a frozen model, and a
+            # refit between indexing and querying would put stored vectors and query vectors
+            # in different spaces, making every similarity score meaningless. Skipped
+            # entirely when a hosted provider is configured, since then it is unused.
+            if not E.hosted_available():
+                corpus = [f"{c.title}\n{c.content}" for c in pending]
+                fingerprint = local_semantic.fit(corpus, E.dim())
+                if fingerprint:
+                    log.info("local semantic model fitted for this corpus: %s", fingerprint)
+
+            batch_size = 64
+            for start in range(0, len(pending), batch_size):
+                batch = pending[start:start + batch_size]
+                vectors = E.embed_texts([f"{c.title}\n{c.content}" for c in batch])
+                model_name = E.active_model_name()
+                vector_width = E.dim()
+                for chunk_row, embedding in zip(batch, vectors, strict=False):
+                    if not embedding:
+                        continue
+                    chunk_row.embedding = embedding
+                    # Stamp what produced it, so a later provider change is visible as drift
+                    # rather than silently mixing incomparable vectors in one index.
+                    chunk_row.embedding_model = model_name
+                    chunk_row.embedding_dim = vector_width
+                    written += 1
+            db.flush()
+            if _is_postgres(db) and written:
+                # Mirror into the pgvector column the HNSW index is built on.
+                for chunk_row in pending:
+                    if not chunk_row.embedding:
+                        continue
+                    db.execute(
+                        text("UPDATE knowledge_chunks SET embedding_vec = CAST(:v AS vector) WHERE id = :i"),
+                        {"v": str(list(chunk_row.embedding)), "i": chunk_row.id},
+                    )
+
+        db.commit()
+    except Exception:
+        # The previous index is what students are being served from; a failed rebuild must not
+        # replace it with nothing.
+        db.rollback()
+        log.exception("knowledge index rebuild failed; the previous index was preserved")
+        raise
+
     counts["embedded"] = written
     counts["embedding_backend"] = E.active_backend()
     counts["embedding_model"] = E.active_model_name()
     counts["vector_store"] = "pgvector" if _is_postgres(db) else "json+python-cosine"
     counts["total"] = sum(v for v in counts.values() if isinstance(v, int)) - written
+    counts["excluded"] = excluded
+    counts["excluded_examples"] = excluded_examples
+    #: Approved (VERIFIED) cycles written into the corpus. A candidate is never counted here.
+    counts["admissions_cycles_indexed"] = cycles_indexed
     counts["indexed_at"] = int(datetime.utcnow().timestamp())
     return counts
 

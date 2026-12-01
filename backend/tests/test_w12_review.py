@@ -15,7 +15,7 @@ from app.models.education import Country, Program, University
 from app.services import importer, review
 from sqlalchemy import select
 
-from task2_helpers import cleanup, new_session, utc
+from task2_helpers import cleanup, enrol_reviewer, new_session, utc
 
 
 def _staff_headers(role: str) -> dict:
@@ -23,6 +23,7 @@ def _staff_headers(role: str) -> dict:
     try:
         user = User(email=f"{role.lower()}-{os.urandom(4).hex()}@scholara.test",
                     full_name=f"{role} Probe", password_hash="x", role=role, is_active=True)
+        enrol_reviewer(user)
         db.add(user)
         db.commit()
         token = create_access_token(str(user.id), role)
@@ -129,14 +130,14 @@ def test_an_import_claiming_verified_never_produces_a_verified_record(db):
 # =====================================================================
 # 2. a field decision is not an entity decision
 # =====================================================================
-def test_one_verified_field_does_not_verify_the_whole_record(client, api, auth, db):
+def test_one_verified_field_does_not_verify_the_whole_record(client, api, auth, db, reviewer_auth):
     university = _university(db, "w12-partial-uni")
     programme = _program(db, university, "w12-partial-prog")
     fee = _register(db, "program", programme.id, "tuition_annual", 20000.0)
     name = _register(db, "program", programme.id, "name", programme.name)
     db.commit()
     try:
-        res = client.post(f"{api}/admin/verification/{fee.id}/resolve", headers=auth,
+        res = client.post(f"{api}/admin/verification/{fee.id}/resolve", headers=reviewer_auth,
                           json={"status": "VERIFIED"})
         assert res.status_code == 200, res.text
         body = res.json()
@@ -146,7 +147,7 @@ def test_one_verified_field_does_not_verify_the_whole_record(client, api, auth, 
         db.expire_all()
         assert db.get(Program, programme.id).confidence == "NEEDS_REVIEW"
 
-        res = client.post(f"{api}/admin/verification/{name.id}/resolve", headers=auth,
+        res = client.post(f"{api}/admin/verification/{name.id}/resolve", headers=reviewer_auth,
                           json={"status": "VERIFIED"})
         assert res.status_code == 200, res.text
         assert res.json()["entity_status"] == "VERIFIED", (
@@ -161,16 +162,16 @@ def test_one_verified_field_does_not_verify_the_whole_record(client, api, auth, 
         cleanup(db, programme, university)
 
 
-def test_a_disputed_field_dominates_the_record_state(client, api, auth, db):
+def test_a_disputed_field_dominates_the_record_state(client, api, auth, db, reviewer_auth):
     university = _university(db, "w12-dispute-uni")
     programme = _program(db, university, "w12-dispute-prog")
     fee = _register(db, "program", programme.id, "tuition_annual", 20000.0)
     other = _register(db, "program", programme.id, "name", programme.name)
     db.commit()
     try:
-        client.post(f"{api}/admin/verification/{fee.id}/resolve", headers=auth,
+        client.post(f"{api}/admin/verification/{fee.id}/resolve", headers=reviewer_auth,
                     json={"status": "VERIFIED"})
-        res = client.post(f"{api}/admin/verification/{other.id}/resolve", headers=auth,
+        res = client.post(f"{api}/admin/verification/{other.id}/resolve", headers=reviewer_auth,
                           json={"status": "CONFLICTING", "note": "two sources disagree"})
         assert res.status_code == 200, res.text
         assert res.json()["entity_status"] == "CONFLICTING"
@@ -188,13 +189,13 @@ def test_a_disputed_field_dominates_the_record_state(client, api, auth, db):
 # =====================================================================
 # 3. a refusal carries a reason
 # =====================================================================
-def test_a_non_verified_decision_requires_a_note(client, api, auth, db):
+def test_a_non_verified_decision_requires_a_note(client, api, auth, db, reviewer_auth):
     university = _university(db, "w12-note-uni")
     programme = _program(db, university, "w12-note-prog")
     field = _register(db, "program", programme.id, "tuition_annual", 20000.0)
     db.commit()
     try:
-        res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=auth,
+        res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=reviewer_auth,
                           json={"status": "OUTDATED"})
         assert res.status_code == 400
         assert "note" in res.json()["detail"].lower()
@@ -202,7 +203,7 @@ def test_a_non_verified_decision_requires_a_note(client, api, auth, db):
         assert db.get(DataVerification, field.id).status == "NEEDS_REVIEW", (
             "a refused decision must change nothing")
 
-        res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=auth,
+        res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=reviewer_auth,
                           json={"status": "OUTDATED", "note": "the fee page 404s"})
         assert res.status_code == 200, res.text
     finally:
@@ -212,13 +213,13 @@ def test_a_non_verified_decision_requires_a_note(client, api, auth, db):
         cleanup(db, programme, university)
 
 
-def test_an_unknown_status_is_refused(client, api, auth, db):
+def test_an_unknown_status_is_refused(client, api, auth, db, reviewer_auth):
     university = _university(db, "w12-status-uni")
     programme = _program(db, university, "w12-status-prog")
     field = _register(db, "program", programme.id, "tuition_annual", 20000.0)
     db.commit()
     try:
-        res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=auth,
+        res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=reviewer_auth,
                           json={"status": "APPROVED_PLEASE"})
         assert res.status_code == 400
     finally:
@@ -364,13 +365,13 @@ def test_the_review_queue_is_bounded_and_paginated(client, api, auth):
     assert "items" in body and len(body["items"]) <= 3
 
 
-def test_a_verified_field_is_reported_with_its_reviewer(client, api, auth, db):
+def test_a_verified_field_is_reported_with_its_reviewer(client, api, auth, db, reviewer_auth):
     university = _university(db, "w12-reviewer-uni")
     programme = _program(db, university, "w12-reviewer-prog")
     field = _register(db, "program", programme.id, "tuition_annual", 20000.0)
     db.commit()
     try:
-        res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=auth,
+        res = client.post(f"{api}/admin/verification/{field.id}/resolve", headers=reviewer_auth,
                           json={"status": "VERIFIED"})
         assert res.status_code == 200
         db.expire_all()
@@ -488,7 +489,7 @@ def test_the_verification_register_cannot_be_written_by_a_counselor(client, api,
     db.commit()
 
 
-def test_a_stale_expected_status_is_refused(client, api, auth, db):
+def test_a_stale_expected_status_is_refused(client, api, auth, db, reviewer_auth):
     """Two reviewers on one field: the second cannot overwrite the first's decision."""
     university = _university(db, "w12-race-uni")
     programme = _program(db, university, "w12-race-prog")
@@ -497,11 +498,11 @@ def test_a_stale_expected_status_is_refused(client, api, auth, db):
     field_id = field.id
     db.commit()
     try:
-        first = client.post(f"{api}/admin/verification/{field_id}/resolve", headers=auth,
+        first = client.post(f"{api}/admin/verification/{field_id}/resolve", headers=reviewer_auth,
                             json={"status": "VERIFIED", "expected_status": "NEEDS_REVIEW"})
         assert first.status_code == 200, first.text
 
-        second = client.post(f"{api}/admin/verification/{field_id}/resolve", headers=auth,
+        second = client.post(f"{api}/admin/verification/{field_id}/resolve", headers=reviewer_auth,
                              json={"status": "OUTDATED", "note": "changed my mind",
                                    "expected_status": "NEEDS_REVIEW"})
         assert second.status_code == 409, (

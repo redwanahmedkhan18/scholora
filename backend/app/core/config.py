@@ -103,7 +103,10 @@ class Settings(BaseSettings):
     s3_secret_key: str = ""
 
     # --- auth hardening ---------------------------------------------------
-    mfa_required_roles: str = "ADMIN,SENIOR_COUNSELOR"
+    #: DATA_MANAGER decides whether a claim becomes verified fact, so it carries the same
+    #: second-factor requirement as the roles above it (Campaign 26). The approval endpoints add a
+    #: further check (``require_reviewer``) that does not depend on this setting at all.
+    mfa_required_roles: str = "ADMIN,DATA_MANAGER,SENIOR_COUNSELOR"
     mfa_issuer: str = "Scholara"
     # How long a half-authenticated login may be finished with a second factor. Short by
     # design: the challenge token proves only "this password was correct".

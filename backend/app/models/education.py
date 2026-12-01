@@ -216,6 +216,36 @@ class University(Base, TimestampMixin, SeoMixin, VerificationMixin):
     professors: Mapped[List["Professor"]] = relationship(back_populates="university", cascade="all, delete-orphan")
     partnership: Mapped[Optional["UniversityPartnership"]] = relationship(
         back_populates="university", uselist=False, cascade="all, delete-orphan")
+    aliases: Mapped[List["UniversityAlias"]] = relationship(
+        back_populates="university", cascade="all, delete-orphan",
+        order_by="UniversityAlias.name")
+
+
+class UniversityAlias(Base, TimestampMixin):
+    """Another name an institution is known by, without creating a second institution.
+
+    Institutions rename and merge ("Tokyo Institute of Technology" became part of "Institute of
+    Science Tokyo"; "Ryerson University" became "Toronto Metropolitan University"). A student who
+    types the former name must reach the current record, and the catalogue must never hold two
+    institutions for one campus. The alias is therefore a *name for* a university, carrying its own
+    source so the rename itself is provenance, not folklore (Campaign 24).
+    """
+
+    __tablename__ = "university_aliases"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    university_id: Mapped[int] = mapped_column(
+        ForeignKey("universities.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    #: Casefolded, whitespace-collapsed form. Unique across the table, because one name cannot
+    #: identify two institutions - that constraint is what stops a duplicate being created.
+    name_normalized: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    #: FORMER_NAME, LEGAL_NAME, ABBREVIATION or ALIAS.
+    kind: Mapped[str] = mapped_column(String(20), default="ALIAS")
+    source_url: Mapped[Optional[str]] = mapped_column(String(600))
+    is_active: Mapped[bool] = mapped_column(default=True)
+
+    university: Mapped["University"] = relationship(back_populates="aliases")
 
 
 @event.listens_for(University, "before_insert")

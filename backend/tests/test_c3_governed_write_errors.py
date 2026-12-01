@@ -32,7 +32,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from skip_policy import skip_pg_only
-from task2_helpers import new_session, utc
+from task2_helpers import enrol_reviewer, new_session, utc
 
 OFFICIAL = "TIER_1_OFFICIAL_UNIVERSITY"
 SOURCE = "https://c2-11.example.edu/fees"
@@ -43,6 +43,7 @@ def _staff(role: str = "DATA_MANAGER") -> dict:
     try:
         user = User(email=f"c211-{os.urandom(4).hex()}@scholara.test",
                     full_name=f"C2-11 {role}", password_hash="x", role=role, is_active=True)
+        enrol_reviewer(user)
         db.add(user)
         db.commit()
         return {"Authorization": f"Bearer {create_access_token(str(user.id), role)}",

@@ -7,6 +7,8 @@ suite sees the same seeded catalogue it did before.
 """
 from __future__ import annotations
 
+import base64
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 
@@ -158,6 +160,26 @@ def cleanup(db, *objects: Any) -> None:
 
 def new_session():
     return SessionLocal()
+
+
+#: A fixed, well-known TOTP seed. Probe accounts are created inside the test database and never
+#: reachable from a deployment, so the value is not a secret; it exists so that a probe account can
+#: satisfy the reviewer gate the same way a real reviewer does, by *enrolling* a second factor.
+PROBE_TOTP_SECRET = base64.b32encode(os.urandom(20)).decode().rstrip("=")
+
+
+def enrol_reviewer(user, *, secret: str = PROBE_TOTP_SECRET):
+    """Give a probe account an enrolled authenticator.
+
+    Campaign 26 gates every approval endpoint on an *enrolled* second factor, not on a role setting,
+    because a role name is a claim about a deployment while an enrolment is a fact about an account.
+    Tests that exercise the review workflow therefore have to create reviewers that are enrolled -
+    which is the point: a probe account with no second factor is exactly what the gate refuses, and
+    ``tests/test_campaign26_*`` asserts that it is refused.
+    """
+    user.mfa_secret = user.mfa_secret or secret
+    user.mfa_confirmed_at = utc()
+    return user
 
 
 def open_assistant_session(client, api: str, profile_token: str | None = None):

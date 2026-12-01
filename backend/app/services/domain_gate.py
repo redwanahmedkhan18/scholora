@@ -72,6 +72,12 @@ STRONG: Dict[str, Tuple[str, ...]] = {
         "tuition", "tuition fee", "tuition fees", "scholarship", "scholarships", "financial aid",
         "waiver", "assistantship", "stipend", "living cost", "living costs", "cost of living",
         "fee structure",
+        # Campaign 27: "does this scholarship cover living expenses?" was refused as off-topic
+        # because the vocabulary held "living cost(s)" and "cost of living" but not the ordinary
+        # phrasing a student actually uses when asking what an award pays for.
+        "living expenses", "living expense", "accommodation cost", "accommodation costs",
+        "fully funded", "fully-funded", "merit award", "merit scholarship", "tuition waiver",
+        "cover tuition", "covers tuition", "cover living", "covers living", "funding",
     ),
     "process": (
         "application deadline", "deadline", "deadlines", "intake", "intakes", "statement of purpose",
@@ -86,7 +92,14 @@ STRONG: Dict[str, Tuple[str, ...]] = {
         "counselor", "counsellor", "appointment", "consultation", "shortlist", "profile assessment",
         "study abroad", "study overseas", "abroad", "overseas",
     ),
-    "destination": ("university", "universities", "college", "colleges", "campus"),
+    # Institution-type nouns, not just the word "university". A student asking "Where is
+    # Institute of Science Tokyo?" or "Is the Tokyo Institute of Technology still separate?"
+    # names a higher-education institution without ever typing "university", and used to be
+    # refused as off-topic. These nouns are narrow enough that "what is the capital of
+    # Canada?" still has none of them.
+    "destination": ("university", "universities", "college", "colleges", "campus",
+                    "institute", "institutes", "academy", "polytechnic", "school of",
+                    "business school", "medical school", "technology institute"),
 }
 
 WEAK: Dict[str, Tuple[str, ...]] = {

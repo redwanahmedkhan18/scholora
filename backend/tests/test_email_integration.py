@@ -258,7 +258,13 @@ def test_cli_reset_of_mfa_emails_the_account_holder(monkeypatch, capsys):
     _make_counselor(email)
     configure(monkeypatch)
 
-    assert mgmt_admin.main(["--reset-mfa", email]) == 0
+    from app.core.database import SessionLocal
+    fp_db = SessionLocal()
+    try:
+        fingerprint = mgmt_admin.target_identity(fp_db)["fingerprint"]
+    finally:
+        fp_db.close()
+    assert mgmt_admin.main(["--reset-mfa", email, "--expect-target", fingerprint]) == 0
 
     mail = [r for r in _notifications(email) if r.channel == "EMAIL"]
     assert len(mail) == 1

@@ -38,7 +38,7 @@ COUNTRIES = [
      "Scholarship-rich STEM research with industry links"),
     ("New Zealand", "NZ", "\U0001F1F3\U0001F1FF", "Oceania", "ACTIVE", False, (20000, 38000), (15000, 20000), "NZD",
      "Small cohorts, strong student support and work rights"),
-    ("Japan", "JP", "\U0001F1EF\U0001F1F5", "Asia", "COMING_SOON", False, (5000, 14000), (8000, 12000), "USD",
+    ("Japan", "JP", "\U0001F1EF\U0001F1F5", "Asia", "ACTIVE", False, (5000, 14000), (8000, 12000), "USD",
      "MEXT-funded research pathways - partnerships in progress"),
     ("Finland", "FI", "\U0001F1EB\U0001F1EE", "Europe", "COMING_SOON", False, (8000, 18000), (8000, 12000), "EUR",
      "Innovation-led programmes - partnerships in progress"),
