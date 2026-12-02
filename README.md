@@ -249,7 +249,7 @@ with the switch set, a missing URL is a usage error and any required test that s
 | Job | What it proves |
 | --- | --- |
 | `backend-sqlite` | `ruff check .`, `mypy app scripts`, and the whole suite on the zero-setup engine — 1,272 passed, 58 skipped (the 49 PostgreSQL and 9 Redis tests), every skip named in the log and any other skip a failure |
-| `backend-postgres` | a real PostgreSQL 16 + pgvector service and **two databases**: the migration database starts empty, has exactly one head (asserted to be `b4c5d6e7f8a9`), all seven recovered revisions are checked to still be in the chain, `upgrade head` builds the schema, pgvector and `knowledge_chunks.embedding_vec` are checked, the recovered tables, columns and unique indexes are asserted by name, exactly one `alembic_version` row, `downgrade a7b8c9d0e1f2` → `upgrade head` round-trips, and the app answers `/api/health/live` and `/api/health/ready` with PostgreSQL as its database; then the whole suite runs against the second database with `SCHOLARA_REQUIRE_PG_TESTS=1` (1,321 passed, only the 9 Redis tests skipped), and `tests/test_pg_concurrency.py` is additionally run on its own with a collected-count guard so a suite that is not discovered cannot pass |
+| `backend-postgres` | a real PostgreSQL 16 + pgvector service and **two databases**: the migration database starts empty, has exactly one head **derived from the revision files** (`scripts/check_migration_graph.py --print-head`, never a hard-coded literal, so it cannot go stale), all eleven revisions on top of the published baseline are checked to still be in the chain, `upgrade head` builds the schema, pgvector and `knowledge_chunks.embedding_vec` are checked, the recovered tables, columns and unique indexes are asserted by name, exactly one `alembic_version` row, `downgrade a7b8c9d0e1f2` → `upgrade head` round-trips, and the app answers `/api/health/live` and `/api/health/ready` with PostgreSQL as its database; then the whole suite runs against the second database with `SCHOLARA_REQUIRE_PG_TESTS=1` (only the 9 Redis tests skipped), and `tests/test_pg_concurrency.py` is additionally run on its own with a collected-count guard so a suite that is not discovered cannot pass |
 | `backend-redis` | a real Redis 7 service: the `Cache` facade is proven Redis-backed and shared between two clients (set/get, `incr_with_ttl`, JSON round-trip, `invalidate_prefix`) rather than silently in-process, then the whole suite runs with `SCHOLARA_REQUIRE_REDIS_TESTS=1` (1,281 passed, only the 49 PostgreSQL tests skipped) and `tests/test_redis_live.py` is additionally run on its own with the same collected-count guard |
 | `frontend` | `npm ci`, `npx tsc --noEmit`, and `npm test` — 144 tests, with the TAP pass/fail/skip counts asserted rather than trusting the exit code |
 | `repository-policy` | `scripts/policy-check.py` on the tree, the index, the ignore rules and every commit of the change, plus two mutation tests: the guard must fail when a prohibited path is introduced, and the pytest gate must fail on a foreign skip or an empty run |
@@ -405,12 +405,34 @@ indexed. A database failure is `503` with `Retry-After`, never an empty `200`; a
 `frontend/config/sitemap.js` (pure, tested by `frontend/tests/sitemap.test.ts`): every URL on the
 canonical origin, no duplicates, and rows without a routable slug dropped.
 
-**Health endpoints.** `/api/health/live` touches nothing (use it as Render's health check, so a
-dependency blip cannot cause a restart loop); `/api/health/ready` reports whether the database,
+**Health endpoints.** `/api/health/live` touches nothing and is the endpoint Render's health check
+uses, so a dependency blip cannot cause a restart loop; `/api/health/ready` reports whether the database,
 cache and broker answer, plus a `schema` check that the tables and columns this release queries
-are actually present (`app/core/diagnostics.py: REQUIRED_SCHEMA`, cached for 60 s). A database that
+are actually present (`app/core/diagnostics.py: REQUIRED_SCHEMA`, cached for 60 s) and a
+`migration` check that the recorded Alembic revision is this checkout's head
+(`diagnostics.expected_heads()`, read from `alembic/versions` and cached for the process, so a
+new migration does not silently turn readiness into a false `not_ready`). A database that
 answers `SELECT 1` while missing `countries.iso_code` is `not_ready` - that is the 2026-11-29
-production failure this check exists to catch.
+production failure this check exists to catch; the five evidence tables added in November
+(`monitor_jobs`, `source_snapshots`, `admission_cycles`, `university_aliases`,
+`admission_constraints`) are required by name, because the 2026-12-01 outage was readiness saying
+`ready: true` while every university page 500'd on a missing `admission_constraints`.
+
+A missing required relation answers `not_ready` even when the connection succeeds, an unreadable
+`alembic_version` answers `not_ready`, and a multi-head database is not treated as current. The
+public payload projects each check down to `ok`/`required`/`latency_ms`/`error` - an exception
+*class name* or a fixed code such as `SchemaDrift`/`MigrationState` - and never a host, port,
+database name, driver, SQL fragment or stack trace; the full report (which does carry that
+topology) stays available to operators through `connectivity.readiness_report()` and the CLI.
+
+**Reconciling the reference corpus with production.** The local reference corpus (what
+`./scripts/load-reference-data.sh` replays) and the production database are different datasets,
+with different row ids and different review history. `python -m app.mgmt_reconcile --source
+<reference-db> [--target <url>]` classifies every source claim against a target and writes a
+manifest; it cannot write to either database (`--apply` is refused, PostgreSQL sessions are opened
+with `SET TRANSACTION READ ONLY`, SQLite with `PRAGMA query_only`) and it never proposes
+overwriting a production claim or importing a local `VERIFIED` as a production decision. See
+`app/services/reconciliation.py` and ARCHITECTURE.md §12.2.
 
 **Verifying a production build locally.** Start the API, then:
 

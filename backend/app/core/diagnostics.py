@@ -29,6 +29,33 @@ from app.models.education import Country, Program, Scholarship, University
 log = logging.getLogger(__name__)
 
 
+#: How long a single readiness probe statement may run before PostgreSQL cancels it.
+#:
+#: Readiness is called by a platform probe with its own timeout. Without a server-side bound, a
+#: database that accepts the connection but stalls (a lock, a saturated pooler) makes the probe
+#: hang until the *client* gives up - and a health check that never answers is indistinguishable,
+#: from the platform's side, from a dead process. Bounded means "answers not_ready", which is the
+#: honest answer and the one the deployment logic can act on.
+PROBE_STATEMENT_TIMEOUT_MS = 5000
+
+
+def bound_probe(db: Session, *, timeout_ms: int = PROBE_STATEMENT_TIMEOUT_MS) -> None:
+    """Ask the server to cancel this probe's statements after ``timeout_ms``. Never raises.
+
+    PostgreSQL only (the setting does not exist elsewhere), and deliberately best-effort: a
+    database that refuses ``SET LOCAL`` is not a readiness failure by itself, so the probe goes on
+    with whatever timeouts the connection already has.
+    """
+    try:
+        if db.get_bind().dialect.name != "postgresql":
+            return
+        from sqlalchemy import text as _text
+
+        db.execute(_text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
+    except Exception:  # noqa: BLE001 - a probe must not fail because it could not set a limit
+        return
+
+
 def schema_drift(db: Session) -> Dict[str, Any]:
     """Tables and columns the ORM expects but the live database does not have.
 
@@ -93,6 +120,16 @@ REQUIRED_SCHEMA: Dict[str, tuple[str, ...]] = {
     "appointments": ("id", "consent_contact"),
     "event_registrations": ("id", "consent_contact"),
     "knowledge_chunks": ("id", "provenance"),
+    # ---- Campaign 24/27 evidence tables -------------------------------------------
+    # These arrived after the readiness guard was written. Their absence is exactly the
+    # 2026-12-01 incident: the release read `admission_constraints` on every university page
+    # while readiness kept answering "ready" because the guard never asked about it.
+    "admission_cycles": ("id", "verification_id", "entity_type", "entity_id", "lifecycle", "status"),
+    "source_snapshots": ("id", "source_url", "entity_type", "entity_id", "content_hash"),
+    "monitor_jobs": ("id", "status"),
+    "university_aliases": ("id", "university_id", "name_normalized"),
+    "admission_constraints": ("id", "verification_id", "entity_type", "entity_id",
+                              "constraint_kind"),
     # ---- assistant --------------------------------------------------------------
     "assistant_sessions": ("id", "context_json"),
     "assistant_conversations": ("id", "session_ref_id"),
@@ -140,6 +177,7 @@ def required_schema_drift(db: Session, *, use_cache: bool = True) -> Dict[str, A
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
     try:
+        bound_probe(db)
         inspector = inspect(db.get_bind())
         present = set(inspector.get_table_names())
         for table, columns in REQUIRED_SCHEMA.items():
@@ -272,3 +310,127 @@ def log_schema_drift(db: Session) -> List[str]:
         drift["missing_table_count"], drift["missing_column_count"], ", ".join(missing[:12]),
     )
     return missing
+
+
+#: The Alembic head this release's code was written against, used when the migration scripts
+#: cannot be read (a slimmed image, a relocated checkout).
+#:
+#: Present schema is necessary but not sufficient: a database can hold every required column and
+#: still be one release behind in behaviour (a lifecycle column that the code now writes, a
+#: constraint table the new query expects). Readiness therefore also compares the recorded
+#: migration revision, and refuses to report ready when it is not this exact value.
+#:
+#: It is a *fallback*, not the primary answer: see :func:`expected_heads`. Pinning readiness to a
+#: literal here would make every subsequent migration report a false "not ready" until somebody
+#: remembered to edit this line - and a readiness signal that lies in the other direction is no
+#: better than the one this campaign set out to fix.
+FALLBACK_ALEMBIC_HEAD = "e7f8a9b0c1d2"
+
+_heads_cache: Dict[str, Any] = {"heads": None, "source": ""}
+
+
+def expected_heads() -> Dict[str, Any]:
+    """The Alembic head revision(s) this checkout's migrations produce.
+
+    Read from the revision files themselves, once per process. A database is ready only when it
+    records *every* one of these revisions (normally exactly one). Never raises: if the scripts
+    are unavailable the compiled-in fallback is used, and the source is reported so an operator
+    can tell which answer they got.
+    """
+    if _heads_cache["heads"] is not None:
+        return dict(_heads_cache)
+    heads: tuple[str, ...] = (FALLBACK_ALEMBIC_HEAD,)
+    source = "fallback"
+    try:
+        from pathlib import Path
+
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        root = Path(__file__).resolve().parents[2]
+        ini = root / "alembic.ini"
+        if ini.exists():
+            script = ScriptDirectory.from_config(Config(str(ini)))
+            found = tuple(sorted(script.get_heads()))
+            if found:
+                heads, source = found, "scripts"
+    except Exception:  # noqa: BLE001 - readiness must degrade, not 500
+        heads, source = (FALLBACK_ALEMBIC_HEAD,), "fallback"
+    _heads_cache.update({"heads": heads, "source": source})
+    return dict(_heads_cache)
+
+
+def reset_expected_heads_cache() -> None:
+    """Forget the cached head set. Tests use this after pretending the scripts changed."""
+    _heads_cache["heads"] = None
+    _heads_cache["source"] = ""
+
+
+def migration_status(db: Session, *, use_cache: bool = True) -> Dict[str, Any]:
+    """Whether the database records the release's Alembic revision.
+
+    Outcomes: ``current`` (ok), ``mismatch`` (a different revision), ``missing`` (no recorded
+    revision), ``unavailable`` (the metadata could not be read). Never raises; returns a code
+    only - no SQL, no URL, no row contents.
+    """
+    import time as _time
+
+    if use_cache:
+        cached = _migration_cache["result"]
+        if cached is not None and _time.monotonic() < _migration_cache["expires_at"]:
+            return dict(cached)
+
+    expected = expected_heads()
+    result: Dict[str, Any] = {
+        "ok": False,
+        "current": None,
+        "expected": list(expected["heads"]),
+        "expected_source": expected["source"],
+        "state": "unknown",
+        "error": None,
+    }
+    try:
+        from sqlalchemy import text as _text
+
+        bound_probe(db)
+        # A multi-head database records one row per head; readiness needs the whole set, not the
+        # first row. ``LIMIT 1`` here would call a two-head database "current" by accident.
+        statement = _text("SELECT version_num FROM alembic_version")
+        recorded = {str(v) for v in (db.execute(statement).scalars().all() or []) if v}
+        result["current"] = sorted(recorded)
+        if not recorded:
+            result["state"] = "missing"
+            result["error"] = "MigrationMissing"
+        elif recorded == set(expected["heads"]):
+            result["state"] = "current"
+            result["ok"] = True
+        else:
+            result["state"] = "mismatch"
+            result["error"] = "MigrationState"
+    except SQLAlchemyError as exc:
+        result["state"] = "unavailable"
+        result["error"] = type(exc).__name__
+    except Exception as exc:  # noqa: BLE001 - readiness must not 500 on a driver surprise
+        result["state"] = "unavailable"
+        result["error"] = type(exc).__name__
+
+    if not result["ok"]:
+        log.warning(
+            "database migration revision is %s (state=%s, expected=%s). Readiness reports "
+            "not-ready until `alembic upgrade head` matches the release.",
+            result["error"], result["state"], ",".join(result["expected"]),
+        )
+
+    if use_cache:
+        _migration_cache["result"] = dict(result)
+        _migration_cache["expires_at"] = _time.monotonic() + REQUIRED_SCHEMA_TTL_SECONDS
+    return result
+
+
+_migration_cache: Dict[str, Any] = {"expires_at": 0.0, "result": None}
+
+
+def reset_migration_cache() -> None:
+    """Forget the cached migration answer. Tests and the migration runbook use this."""
+    _migration_cache["expires_at"] = 0.0
+    _migration_cache["result"] = None

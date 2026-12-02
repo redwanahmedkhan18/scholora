@@ -110,6 +110,31 @@ def roots(parents: Dict[str, Optional[Tuple[str, ...]]]) -> List[str]:
     return sorted(r for r, value in parents.items() if not value)
 
 
+def derive_head(versions: Path) -> str:
+    """Return the single head the migration graph ends at, derived from the revision files.
+
+    This is the source of truth for the expected head: the CI job reads it here instead of
+    repeating a literal that silently goes stale the moment a migration is added (the defect
+    this function exists to remove). Ambiguity is a hard failure, never a guess - a graph with
+    zero heads has a cycle, and a graph with several heads is an unmerged or branched chain that
+    ``alembic upgrade head`` refuses anyway. Either way, saying so here is what makes the CI
+    answer the same question the application's own readiness check answers.
+    """
+    revisions, parents = parse_revisions(versions)
+    found = heads(revisions, parents)
+    if not found:
+        raise GraphError(
+            "the migration graph has no head (a cycle?), so there is no revision to expect"
+        )
+    if len(found) > 1:
+        # Ambiguous: two heads mean two independent upgrade targets. Refuse rather than pick one,
+        # because picking one would let a branched chain pass the gate that is meant to catch it.
+        raise GraphError(
+            f"the migration graph has {len(found)} heads, so the expected head is ambiguous: {found}"
+        )
+    return found[0]
+
+
 def check(
     versions: Path,
     expect_head: str,
@@ -219,17 +244,39 @@ def main(argv: Optional[List[str]] = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--versions", required=True, type=Path,
                         help="the directory holding the Alembic revision files")
-    parser.add_argument("--expect-head", required=True,
-                        help="the single revision id the graph must end at")
-    parser.add_argument("--baseline", required=True,
+    parser.add_argument("--expect-head", default="auto",
+                        help="the single revision id the graph must end at; 'auto' (the default) "
+                             "derives it from the graph itself, so the head cannot go stale")
+    parser.add_argument("--print-head", action="store_true",
+                        help="print the derived head and exit; used by CI to populate a single "
+                             "shared value instead of hard-coding the revision in the workflow")
+    parser.add_argument("--baseline", default=None,
                         help="the revision published main is at; must remain in the chain")
     parser.add_argument("--require", action="append", default=[], metavar="REVISION",
                         help="a revision that must remain present; repeatable")
     args = parser.parse_args(argv)
 
+    if args.print_head:
+        # The only output is the derived head, so a caller can do head="$(... --print-head)".
+        # No baseline or required list is needed to answer "which revision is head".
+        try:
+            print(derive_head(args.versions))
+            return 0
+        except GraphError as exc:
+            print(f"::error::migration graph is unreadable: {exc}")
+            return 1
+
+    if args.baseline is None:
+        print("::error::--baseline is required unless --print-head is given")
+        return 1
+
     try:
-        print(describe(args.versions, args.expect_head, args.baseline, args.require))
-        problems = check(args.versions, args.expect_head, args.baseline, args.require)
+        # Resolve 'auto' to the graph's own single head. This is the one place the expected head
+        # is decided, so a stale literal elsewhere cannot make CI disagree with the migrations.
+        expect_head = derive_head(args.versions) if args.expect_head in ("", "auto") \
+            else args.expect_head
+        print(describe(args.versions, expect_head, args.baseline, args.require))
+        problems = check(args.versions, expect_head, args.baseline, args.require)
     except GraphError as exc:
         print(f"::error::migration graph is unreadable: {exc}")
         return 1
@@ -240,7 +287,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"migration graph check failed: {len(problems)} problem(s)")
         return 1
 
-    print(f"migration graph ok: one head ({args.expect_head}), one root, "
+    print(f"migration graph ok: one head ({expect_head}), one root, "
           f"baseline {args.baseline} present, all {len(args.require)} required revisions present")
     return 0
 

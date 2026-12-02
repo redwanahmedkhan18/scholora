@@ -81,11 +81,13 @@ env:
   # commits are not re-litigated on every run (see README.md: the history is declared, the policy
   # is enforced from here on). A push event raises the baseline to the commit it replaced.
   POLICY_BASELINE: 1c0f59f5f62062c82213f6f34bc6852e40a385c2
-  # The Alembic head this release is supposed to be at, and the head published main is at. Both
-  # are asserted, not assumed: a migration added without updating this file fails the PostgreSQL
-  # job, which is the intended reminder to record the new head deliberately. Campaign 3 added
-  # b4c5d6e7f8a9 on top of a3b4c5d6e7f8, so the expected head moved forward with it.
-  EXPECTED_ALEMBIC_HEAD: b4c5d6e7f8a9
+  # The revision published main is at. This stays a literal on purpose: it is a historical anchor
+  # ("the commit main was migrated to"), not a statement about the newest migration, so a new
+  # revision never makes it wrong. The *expected head* is deliberately NOT a literal here - it is
+  # derived from the revision files by the PostgreSQL job below (`--print-head`), which is the one
+  # source of truth. A hard-coded head is what went stale (it named b4c5d6e7f8a9 while the real
+  # repository head was e7f8a9b0c1d2), turning both backend jobs red for every commit after the
+  # Campaign 24/27 migrations landed.
   PUBLISHED_ALEMBIC_BASELINE: a7b8c9d0e1f2
 
 jobs:
@@ -213,7 +215,22 @@ jobs:
                   print("database ready:", name)
           PY
 
-      - name: Exactly one Alembic head, and it is the recovered head
+      - name: Resolve the expected Alembic head from the migration graph
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          # The single source of truth for "which revision is head" is the revision files
+          # themselves, read by the same script that later asserts the graph's shape. Deriving it
+          # here means a migration cannot make this value stale the way the old literal did. An
+          # ambiguous graph (no head, or several heads) fails *here*, with the head list in the
+          # message, rather than as a confusing mismatch further down.
+          head="$(python scripts/check_migration_graph.py --versions alembic/versions --print-head)"
+          test -n "$head" || { echo "::error::could not derive an Alembic head from alembic/versions"; exit 1; }
+          echo "derived Alembic head: $head"
+          # Persist it for the later steps in this job (the revision-row and round-trip asserts).
+          echo "EXPECTED_ALEMBIC_HEAD=$head" >> "$GITHUB_ENV"
+
+      - name: Exactly one Alembic head, and it is the derived head
         working-directory: backend
         env:
           DATABASE_URL: ${{ env.MIGRATION_DATABASE_URL }}
@@ -235,6 +252,9 @@ jobs:
             --require e1f2a3b4c5d6 \
             --require f2a3b4c5d6e7 \
             --require a3b4c5d6e7f8 \
+            --require b4c5d6e7f8a9 \
+            --require c5d6e7f8a9b0 \
+            --require d6e7f8a9b0c1 \
             --require "${EXPECTED_ALEMBIC_HEAD}"
           # The script reads files. Alembic's own view must agree, so ask it too: if the files
           # and the installed metadata ever disagree, this is where that shows up.
@@ -243,7 +263,7 @@ jobs:
           test "$(printf '%s\n' "$heads" | grep -c '(head)')" -eq 1 \
             || { echo "::error::alembic reports more than one head"; exit 1; }
           test "$(printf '%s\n' "$heads" | awk 'NR==1 {print $1}')" = "${EXPECTED_ALEMBIC_HEAD}" \
-            || { echo "::error::alembic disagrees with EXPECTED_ALEMBIC_HEAD"; exit 1; }
+            || { echo "::error::alembic disagrees with the head derived from the revision files"; exit 1; }
 
       - name: The migration database really is empty before the migration
         working-directory: backend
@@ -275,7 +295,6 @@ jobs:
         working-directory: backend
         env:
           DATABASE_URL: ${{ env.MIGRATION_DATABASE_URL }}
-          EXPECTED_HEAD: ${{ env.EXPECTED_ALEMBIC_HEAD }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -283,7 +302,7 @@ jobs:
           import psycopg
 
           url = os.environ["DATABASE_URL"].replace("postgresql+psycopg", "postgresql")
-          expected = os.environ["EXPECTED_HEAD"]
+          expected = os.environ["EXPECTED_ALEMBIC_HEAD"]
           with psycopg.connect(url) as conn:
               ext = conn.execute(
                   "select count(*) from pg_extension where extname = 'vector'").fetchone()[0]
@@ -347,7 +366,6 @@ jobs:
         env:
           DATABASE_URL: ${{ env.MIGRATION_DATABASE_URL }}
           BASELINE: ${{ env.PUBLISHED_ALEMBIC_BASELINE }}
-          EXPECTED_HEAD: ${{ env.EXPECTED_ALEMBIC_HEAD }}
         run: |
           set -euo pipefail
           # Exactly the seven recovered revisions are reversed here, so each one's downgrade() is
@@ -388,7 +406,7 @@ jobs:
                   "select count(*) from information_schema.tables where table_schema = 'public'"
               ).fetchone()[0]
           assert revision[0] == 1, f"alembic_version has {revision[0]} rows after the round trip"
-          assert revision[1] == os.environ["EXPECTED_HEAD"], f"revision is {revision[1]} after the round trip"
+          assert revision[1] == os.environ["EXPECTED_ALEMBIC_HEAD"], f"revision is {revision[1]} after the round trip"
           assert tables > 40, f"{tables} tables after the round trip"
           print(f"round trip ok, revision={revision[1]}, tables={tables}")
           PY

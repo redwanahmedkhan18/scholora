@@ -581,11 +581,38 @@ def check_schema() -> Dict[str, Any]:
     }
 
 
+def check_migration() -> Dict[str, Any]:
+    """The recorded Alembic revision matches this release.
+
+    Schema presence is not migration state: a database can hold every required table and still be
+    a release behind in behaviour. Like :func:`check_schema`, this never raises and never returns
+    a message, a SQL fragment or a URL - only a code and a latency.
+    """
+    started = time.monotonic()
+    try:
+        from app.core import diagnostics
+        from app.core.database import SessionLocal
+
+        with SessionLocal() as db:
+            status = diagnostics.migration_status(db)
+        ok = bool(status["ok"])
+        error = None if ok else (status["error"] or "MigrationState")
+    except Exception as exc:  # noqa: BLE001 - a readiness probe reports, it does not raise
+        ok, error = False, type(exc).__name__
+    return {
+        "ok": ok,
+        "required": True,
+        "latency_ms": round((time.monotonic() - started) * 1000, 2),
+        "error": error,
+    }
+
+
 def readiness_report() -> Dict[str, Any]:
-    """Database + cache + broker + required-schema readiness, production requirements enforced."""
+    """Database + cache + broker + required-schema + migration readiness."""
     production = _is_production()
     database = check_database()
     schema = check_schema()
+    migration = check_migration()
     cache = check_redis_url(
         settings.redis_url, "cache",
         required=bool(_clean(settings.redis_url)) or production,
@@ -594,7 +621,8 @@ def readiness_report() -> Dict[str, Any]:
         settings.celery_broker_url, "celery_broker",
         required=bool(_clean(settings.celery_broker_url)) or production,
     )
-    ready = bool(database["ok"] and cache["ok"] and broker["ok"] and schema["ok"])
+    ready = bool(database["ok"] and cache["ok"] and broker["ok"] and schema["ok"]
+                 and migration["ok"])
     return {
         "status": "ready" if ready else "not_ready",
         "ready": ready,
@@ -604,5 +632,6 @@ def readiness_report() -> Dict[str, Any]:
             "cache": cache,
             "celery_broker": broker,
             "schema": schema,
+            "migration": migration,
         },
     }

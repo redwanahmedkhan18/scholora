@@ -221,19 +221,23 @@ the tree you are reading.
 ```bash
 cd backend
 export DATABASE_URL='postgresql+psycopg://user:pw@127.0.0.1:5432/disposable_db'
-python3 -m alembic heads                                    # b4c5d6e7f8a9 (head) — exactly one
-python3 -m alembic history                                  # the published baseline, then eight revisions
+python3 -m alembic heads                                    # exactly one head — derive it, never hard-code it
+python3 -m alembic history                                  # the published baseline, then eleven revisions
 python3 -m alembic upgrade head                             # 51 tables + alembic_version
 python3 -m alembic downgrade a7b8c9d0e1f2                    # back to the published baseline
 python3 -m alembic upgrade head
 ```
 
-The eight revisions on top of the published baseline `a7b8c9d0e1f2` are `b8c9d0e1f2a3`
+The eleven revisions on top of the published baseline `a7b8c9d0e1f2` are `b8c9d0e1f2a3`
 (destination hierarchy, university regions, chunk provenance), `c9d0e1f2a3b4` (assistant sessions),
 `d7e8f9a0b1c2` (pending object deletions), `d9e0f1a2b3c4` (explicit contact consent), `e1f2a3b4c5d6`
 (assistant context slots), `f2a3b4c5d6e7` (catalogue changes), `a3b4c5d6e7f8` (unique change
-version) and `b4c5d6e7f8a9` (full-length verification evidence; the downgrade refuses while evidence
-longer than 400 characters exists rather than truncating it). `tests/test_pg_concurrency.py` is the suite that needs the real server; it runs against a
+version), `b4c5d6e7f8a9` (full-length verification evidence; the downgrade refuses while evidence
+longer than 400 characters exists rather than truncating it), and the three evidence-table revisions
+`c5d6e7f8a9b0` (admission cycle metadata), `d6e7f8a9b0c1` (university aliases) and `e7f8a9b0c1d2`
+(admission constraints, the current head). The expected head is not a literal anywhere: the CI job
+derives it from these files (`scripts/check_migration_graph.py --print-head`) and the readiness check
+derives it with `diagnostics.expected_heads()`, so it cannot go stale. `tests/test_pg_concurrency.py` is the suite that needs the real server; it runs against a
 dedicated schema (`pgcamp`) and drops it first, so it can share a disposable database.
 
 ---

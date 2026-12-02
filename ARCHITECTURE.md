@@ -581,6 +581,31 @@ It returns the *names* of the failed dependencies only, plus a fixed `SchemaDrif
 schema check - never SQL, credentials or column names; liveness (`/api/health/live`) touches
 nothing, so a dependency blip cannot put Render into a restart loop.
 
+Readiness also compares the **recorded Alembic revision** with this checkout's head
+(`diagnostics.expected_heads()`, read from `alembic/versions` once per process and cached; the
+compiled-in `FALLBACK_ALEMBIC_HEAD` is used only when the scripts are unreadable). Presence is not
+state: a database can hold every required column and still be a release behind in behaviour. Four
+outcomes are distinguished - `current`, `mismatch`, `missing` (no recorded revision) and
+`unavailable` (the metadata could not be read) - and only `current` is ready. A multi-head database
+records one row per head and is not current either, which a `LIMIT 1` lookup used to hide. Each
+check is bounded and cached for 60 s, so a probe storm costs no extra round trips, and none of them
+raises: a failed inspection is `not_ready`, never a 500.
+
+**Evidence corpora are not interchangeable.** The reference corpus replayed by
+`./scripts/load-reference-data.sh` and the production database hold different institutions, rows and
+review history (production has held 23 institutions and a handful of claims while a freshly replayed
+reference corpus holds 111 institutions and thousands). `app/services/reconciliation.py` (CLI:
+`python -m app.mgmt_reconcile`) therefore classifies rather than copies: institutions are matched by
+slug, official name and recorded alias and never by row id; programmes by institution + slug/name;
+intakes by programme + label; countries and scholarships by slug. Every source claim lands in exactly
+one class (`EXACT_MATCH`, `SAFE_ADDITIVE_CANDIDATE`, `POTENTIAL_DUPLICATE`, `IDENTITY_CONFLICT`,
+`PROGRAMME_SCOPE_MISMATCH`, `SOURCE_OUTDATED`, `INSUFFICIENT_EVIDENCE`, `REQUIRES_HUMAN_DECISION`,
+`EXCLUDED`), with a stable hash over the canonical JSON so two runs against unchanged corpora are
+byte-comparable. Evidence whose entity is absent from the target is `EXCLUDED` and reported under
+`catalogue_gaps`: creating that institution or programme is a catalogue import with its own review,
+not an evidence import. A local `VERIFIED` is never proposed as a production decision, and an
+existing production claim is never proposed for overwrite.
+
 **What this repository cannot tell you.** Service names, instance types, the deployed commit,
 whether a dedicated beat service exists and is a single instance, the worker's pool flag,
 Supabase backup schedule and retention, the storage bucket behind `STORAGE_BACKEND`, and which

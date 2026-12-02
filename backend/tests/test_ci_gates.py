@@ -397,3 +397,101 @@ def test_the_real_alembic_graph_is_the_expected_shape():
                   "c5d6e7f8a9b0", "d6e7f8a9b0c1", "e7f8a9b0c1d2"),
     )
     assert problems == [], problems
+
+
+# =====================================================================
+# The expected head is derived, not hard-coded (Campaign 37 CI correction)
+# =====================================================================
+# The defect this pins: ``.github/workflows/ci.yml`` used to carry a literal
+# ``EXPECTED_ALEMBIC_HEAD: b4c5d6e7f8a9`` that went stale when later migrations landed, so both
+# backend jobs were red on every commit past the Campaign 24/27 migrations. The head is now read
+# from the revision files, so it cannot go stale, and the tests below prove the derivation and
+# refuse a return to a hard-coded literal.
+
+def test_derive_head_returns_the_single_graph_head(tmp_path):
+    versions = _write_versions(tmp_path, MIGRATIONS)
+    assert graph.derive_head(versions) == HEAD
+
+
+def test_derive_head_refuses_an_ambiguous_multi_head_graph(tmp_path):
+    migrations = dict(MIGRATIONS)
+    migrations["f6"] = ("branch", "d4")  # d4 gains a second child: two heads
+    versions = _write_versions(tmp_path, migrations)
+    with pytest.raises(graph.GraphError) as excinfo:
+        graph.derive_head(versions)
+    assert "ambiguous" in str(excinfo.value)
+    assert "2 heads" in str(excinfo.value)
+
+
+def test_derive_head_refuses_a_graph_with_no_head(tmp_path):
+    # A two-revision cycle has no head at all; deriving one would be a guess, so it must fail.
+    versions = tmp_path / "versions"
+    versions.mkdir(parents=True)
+    for revision, down in (("x1", "x2"), ("x2", "x1")):
+        (versions / f"{revision}_cycle.py").write_text(
+            f'revision = "{revision}"\ndown_revision = "{down}"\n', encoding="utf-8")
+    with pytest.raises(graph.GraphError) as excinfo:
+        graph.derive_head(versions)
+    assert "no head" in str(excinfo.value)
+
+
+def test_print_head_emits_only_the_revision(tmp_path, capsys):
+    versions = _write_versions(tmp_path, MIGRATIONS)
+    # --print-head needs neither a baseline nor a required list: its only answer is the head.
+    assert graph.main(["--versions", str(versions), "--print-head"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert out == HEAD, out
+
+
+def test_print_head_exits_nonzero_on_an_ambiguous_graph(tmp_path):
+    migrations = dict(MIGRATIONS)
+    migrations["f6"] = ("branch", "d4")
+    versions = _write_versions(tmp_path, migrations)
+    assert graph.main(["--versions", str(versions), "--print-head"]) == 1
+
+
+def test_the_ci_derived_head_equals_the_application_expected_heads():
+    """CI and the running application must agree on the head, or a deploy passes CI and then
+    fails its own readiness check (or the reverse). The app derives it with Alembic's
+    ScriptDirectory; CI derives it by parsing the files. This ties the two together."""
+    from app.core.diagnostics import expected_heads, reset_expected_heads_cache
+
+    reset_expected_heads_cache()
+    versions = REPO_ROOT / "backend" / "alembic" / "versions"
+    ci_head = graph.derive_head(versions)
+    app_heads = expected_heads()
+    assert app_heads["source"] == "scripts", app_heads
+    assert app_heads["heads"] == (ci_head,), (app_heads, ci_head)
+
+
+def test_the_ci_workflow_no_longer_hard_codes_the_expected_head():
+    """A stale literal in the workflow is exactly the defect Campaign 37 fixed. Guard it.
+
+    The head must be derived (``--print-head`` into ``$GITHUB_ENV``) and there must be no
+    ``EXPECTED_ALEMBIC_HEAD: <literal>`` or ``EXPECTED_ALEMBIC_HEAD=...`` assignment in the
+    workflow's ``env:`` blocks. The *published baseline* may stay a literal - it is a historical
+    anchor, not the head."""
+    import re
+
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    # No static assignment of the head anywhere in the file.
+    assert not re.search(r"^\s*EXPECTED_ALEMBIC_HEAD:\s*\S", workflow, re.MULTILINE), (
+        "the workflow hard-codes EXPECTED_ALEMBIC_HEAD; derive it with --print-head instead"
+    )
+    # The one place it is set must be from the derivation step...
+    assert "EXPECTED_ALEMBIC_HEAD=$head" in workflow
+    assert "--print-head" in workflow
+    # ...and the historically wrong revision must not appear as an expectation anywhere.
+    assert "EXPECTED_ALEMBIC_HEAD: b4c5d6e7f8a9" not in workflow
+
+
+def test_a_stale_expected_head_against_the_real_graph_is_rejected():
+    """The exact regression: the old b4c5d6e7f8a9 literal must fail against the real repository
+    graph. If someone reintroduces it, this test names the failure the CI job would print."""
+    versions = REPO_ROOT / "backend" / "alembic" / "versions"
+    problems = graph.check(versions, expect_head="b4c5d6e7f8a9",
+                           baseline="a7b8c9d0e1f2", required=())
+    assert any("expected b4c5d6e7f8a9" in p for p in problems), problems
+    assert graph.main(["--versions", str(versions), "--expect-head", "b4c5d6e7f8a9",
+                       "--baseline", "a7b8c9d0e1f2"]) == 1
+

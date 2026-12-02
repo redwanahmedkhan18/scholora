@@ -168,6 +168,20 @@ def _database():
     # first makes every run start from the same schema regardless of what the last one did.
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
+    # A migrated database records its Alembic revision; ``create_all`` does not. Readiness now
+    # refuses to report ready without that record, so the fixture stamps the release head(s) -
+    # the same values the migrations leave behind after ``alembic upgrade head``.
+    from app.core.diagnostics import expected_heads, reset_migration_cache, reset_required_schema_cache
+    from sqlalchemy import text as _stamp
+
+    with engine.begin() as conn:
+        conn.execute(_stamp("DROP TABLE IF EXISTS alembic_version"))
+        conn.execute(_stamp("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        for _head in expected_heads()["heads"]:
+            conn.execute(_stamp("INSERT INTO alembic_version (version_num) VALUES (:v)"),
+                         {"v": _head})
+    reset_migration_cache()
+    reset_required_schema_cache()
     from app.core.config import settings
 
     if engine.dialect.name == "postgresql":

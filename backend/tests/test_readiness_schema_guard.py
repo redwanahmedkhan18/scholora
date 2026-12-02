@@ -22,6 +22,12 @@ def isolated_db(tmp_path):
     """A private database with the full model schema, safe to break."""
     engine = create_engine(f"sqlite:///{tmp_path/'schema.db'}")
     Base.metadata.create_all(engine)
+    from app.core.diagnostics import expected_heads
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        for _head in expected_heads()["heads"]:
+            conn.execute(text("INSERT INTO alembic_version (version_num) VALUES (:v)"),
+                         {"v": _head})
     maker = sessionmaker(bind=engine)
     diagnostics.reset_required_schema_cache()
     session = maker()
