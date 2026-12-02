@@ -1252,8 +1252,12 @@ def identity_start_email_change(user_id: int, body: EmailChangeIn,
     target = db.get(User, user_id)
     if not target:
         raise HTTPException(404, "User not found")
+    from app.core.config import settings
     try:
-        return identity.start_change(db, target=target, new_email=body.email, actor=user)
+        # The confirmation link emailed to the new mailbox must be an absolute URL on the public
+        # site origin, or the recipient cannot click it (a bare "/verify-email?..." has no host).
+        return identity.start_change(db, target=target, new_email=body.email, actor=user,
+                                     base_url=settings.public_site_url)
     except identity.EmailChangeError as exc:
         raise HTTPException(409 if exc.code in ("duplicate_email", "unchanged") else 400,
                             exc.message) from None

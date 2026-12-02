@@ -316,3 +316,35 @@ def test_a_counselor_cannot_use_the_identity_endpoints(client, api, db):
     assert tok, "counselor should be able to sign in"
     h = {"Authorization": f"Bearer {tok}"}
     assert client.get(f"{api}/admin/identity/accounts", headers=h).status_code == 403
+
+
+def test_proposal_email_link_is_absolute_on_public_origin(client, api, auth, captured, db):
+    """The confirmation link emailed to the new mailbox must be an absolute URL on the public site
+    origin, or the recipient cannot click it (Campaign 43 defect fix: a bare '/verify-email?...'
+    path has no host)."""
+    from app.core.config import settings
+
+    u = _mk_user(db, email="origin-target@example.test")
+    res = client.post(f"{api}/admin/identity/users/{u.id}/email-change", headers=auth,
+                      json={"email": "origin-new@example.test"})
+    assert res.status_code == 200, res.text
+    msg = [m for m in captured if m["to"] == "origin-new@example.test"][-1]
+    origin = settings.public_site_url.rstrip("/")
+    assert origin.startswith("http"), origin
+    assert f"{origin}/verify-email?token=" in msg["text"], msg["text"]
+
+
+def test_proposal_link_origin_ignores_malicious_host_header(client, api, auth, captured, db):
+    """The confirmation origin comes from validated settings, never from the request Host/forwarded
+    header, so a spoofed Host cannot redirect the link to an attacker's domain."""
+    from app.core.config import settings
+
+    u = _mk_user(db, email="host-target@example.test")
+    res = client.post(f"{api}/admin/identity/users/{u.id}/email-change", headers={**auth,
+                      "Host": "evil.example", "X-Forwarded-Host": "evil.example"},
+                      json={"email": "host-new@example.test"})
+    assert res.status_code == 200, res.text
+    msg = [m for m in captured if m["to"] == "host-new@example.test"][-1]
+    origin = settings.public_site_url.rstrip("/")
+    assert f"{origin}/verify-email?token=" in msg["text"], msg["text"]
+    assert "evil.example" not in msg["text"], "Host header must not influence the link origin"
