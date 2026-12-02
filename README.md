@@ -249,7 +249,7 @@ with the switch set, a missing URL is a usage error and any required test that s
 | Job | What it proves |
 | --- | --- |
 | `backend-sqlite` | `ruff check .`, `mypy app scripts`, and the whole suite on the zero-setup engine — 1,272 passed, 58 skipped (the 49 PostgreSQL and 9 Redis tests), every skip named in the log and any other skip a failure |
-| `backend-postgres` | a real PostgreSQL 16 + pgvector service and **two databases**: the migration database starts empty, has exactly one head **derived from the revision files** (`scripts/check_migration_graph.py --print-head`, never a hard-coded literal, so it cannot go stale), all eleven revisions on top of the published baseline are checked to still be in the chain, `upgrade head` builds the schema, pgvector and `knowledge_chunks.embedding_vec` are checked, the recovered tables, columns and unique indexes are asserted by name, exactly one `alembic_version` row, `downgrade a7b8c9d0e1f2` → `upgrade head` round-trips, and the app answers `/api/health/live` and `/api/health/ready` with PostgreSQL as its database; then the whole suite runs against the second database with `SCHOLARA_REQUIRE_PG_TESTS=1` (only the 9 Redis tests skipped), and `tests/test_pg_concurrency.py` is additionally run on its own with a collected-count guard so a suite that is not discovered cannot pass |
+| `backend-postgres` | a real PostgreSQL 16 + pgvector service and **two databases**: the migration database starts empty, has exactly one head **derived from the revision files** (`scripts/check_migration_graph.py --print-head`, never a hard-coded literal, so it cannot go stale), all twelve revisions on top of the published baseline are checked to still be in the chain, `upgrade head` builds the schema, pgvector and `knowledge_chunks.embedding_vec` are checked, the recovered tables, columns and unique indexes are asserted by name, exactly one `alembic_version` row, `downgrade a7b8c9d0e1f2` → `upgrade head` round-trips, and the app answers `/api/health/live` and `/api/health/ready` with PostgreSQL as its database; then the whole suite runs against the second database with `SCHOLARA_REQUIRE_PG_TESTS=1` (only the 9 Redis tests skipped), and `tests/test_pg_concurrency.py` is additionally run on its own with a collected-count guard so a suite that is not discovered cannot pass |
 | `backend-redis` | a real Redis 7 service: the `Cache` facade is proven Redis-backed and shared between two clients (set/get, `incr_with_ttl`, JSON round-trip, `invalidate_prefix`) rather than silently in-process, then the whole suite runs with `SCHOLARA_REQUIRE_REDIS_TESTS=1` (1,281 passed, only the 49 PostgreSQL tests skipped) and `tests/test_redis_live.py` is additionally run on its own with the same collected-count guard |
 | `frontend` | `npm ci`, `npx tsc --noEmit`, and `npm test` — 144 tests, with the TAP pass/fail/skip counts asserted rather than trusting the exit code |
 | `repository-policy` | `scripts/policy-check.py` on the tree, the index, the ignore rules and every commit of the change, plus two mutation tests: the guard must fail when a prohibited path is introduced, and the pytest gate must fail on a foreign skip or an empty run |
@@ -621,6 +621,25 @@ The CLI refuses a published password, does not enrol MFA, and does not create a 
 reviewer then signs in and enrols their own authenticator; until that factor exists the gate keeps
 refusing and the queue shows the exact reason. See `campaign29-owner-account-and-mfa-instructions.md`
 for the full, secret-free procedure.
+
+#### Changing a staff account's email (verified)
+
+An account's email is its login identifier, so replacing one is an **identity change**, not a form
+field. The generic admin form refuses to set `email` on `PUT /admin/users/{id}` (409) — before this a
+staff edit could point an account's login at any address, unverified. The only path is a verified
+change on the **Admin → User identity & email** screen (API: `/api/v1/admin/identity/...`), ADMIN-only:
+
+1. An administrator proposes the new address. It is normalised and validated, and rejected if it is
+already held (by a live account or another pending proposal).
+2. A single-use, 24-hour token is emailed to the **new** mailbox. The current `email` stays
+authoritative — nothing about the account changes yet.
+3. The new mailbox confirms the link (`POST /api/v1/auth/email-change/confirm`, proved by the token,
+   not a session). Only then is `email` replaced, in one transaction, and `email_verified_at` set.
+
+An email change never alters a role, a password, MFA state or account status; the DATA_MANAGER
+reviewer therefore stays blocked (`MFA_NOT_ENROLLED`, then `PUBLISHED_CREDENTIAL`) until those are
+done separately. There is **no bulk replace**; the identity screen is an inventory plus an individual,
+verified change per account. The token is stored only as a hash and is never returned by an API.
 
 #### A review session
 

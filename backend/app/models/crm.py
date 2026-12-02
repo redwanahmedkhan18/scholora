@@ -37,6 +37,20 @@ class User(Base, TimestampMixin):
     failed_login_count: Mapped[int] = mapped_column(Integer, default=0)
     locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime)
 
+    # --- email identity + verified email change (Campaign 40) ----------------
+    # Email is the login identifier, so replacing it is an identity change, not data entry.
+    # The canonical `email` is only ever replaced after the *new* address proves ownership by
+    # receiving a single-use token. Until then the proposal lives in `pending_email` and the
+    # current address stays authoritative. None of these columns is writable through the generic
+    # admin CRUD; the only writer is app/services/identity.py.
+    email_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    pending_email: Mapped[Optional[str]] = mapped_column(String(200))
+    # The token is stored as a hash, never in plaintext: a database or backup reader cannot use it.
+    pending_email_token_hash: Mapped[Optional[str]] = mapped_column(String(128))
+    pending_email_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    pending_email_requested_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    pending_email_requested_by: Mapped[Optional[str]] = mapped_column(String(200))
+
 
 class StudentProfile(Base, TimestampMixin):
     """§32 - the profile that feeds the eligibility and matching engines."""

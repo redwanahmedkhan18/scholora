@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy import false, func, or_, select
 from sqlalchemy.exc import (
     DisconnectionError,
@@ -58,7 +59,7 @@ from app.models.education import (
     University,
 )
 from app.services import destinations as destinations_service
-from app.services import fx, rotation
+from app.services import fx, identity, rotation
 
 log = logging.getLogger(__name__)
 
@@ -1002,3 +1003,23 @@ def sitemap_data(db: Session = Depends(get_db)):
             status_code=500,
             detail="Sitemap data unavailable: this release does not match the database schema",
         ) from exc
+
+
+
+class EmailChangeConfirmIn(BaseModel):
+    token: str
+
+
+@router.post("/auth/email-change/confirm")
+def confirm_email_change(body: EmailChangeConfirmIn, db: Session = Depends(get_db)):
+    """Confirm a pending email change with the single-use token sent to the new mailbox.
+
+    Public on purpose: the token, not a session, is the proof. It is bound to one account and one
+    address, expires, and is consumed on success - so it cannot be replayed or reused for another
+    account. Confirmation swaps a verified address onto an existing account; it never creates a
+    session and never changes a role, password, MFA or account status.
+    """
+    try:
+        return identity.confirm_change(db, token=body.token)
+    except identity.EmailChangeError as exc:
+        raise HTTPException(400, exc.message) from None

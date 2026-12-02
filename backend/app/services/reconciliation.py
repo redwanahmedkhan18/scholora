@@ -617,6 +617,7 @@ def build_manifest(*, source_db: Session, target_db: Session,
         },
     }
     manifest["content_hash"] = manifest_hash(manifest)
+    manifest["stable_hash"] = stable_hash(manifest)
     return manifest
 
 
@@ -683,6 +684,43 @@ def manifest_hash(manifest: Dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+#: Candidate fields that are assigned when a corpus is *built*, not when it is *classified*.
+#:
+#: ``source_claim_id`` is the source database's own auto-increment id, and ``retrieved_at`` /
+#: ``verified_at`` / ``review_due_at`` are stamped with the import-time clock. Two independent
+#: rebuilds from the same versioned CSVs therefore assign different values to these fields even
+#: though every logical claim is identical. Including them in the content hash made the hash an
+#: instance fingerprint rather than a content fingerprint: three rebuilds of the same corpus
+#: produced three different ``content_hash`` values while every classification was byte-identical
+#: (Campaign 38 WT1 finding). ``stable_hash`` hashes the classification over a projection that drops
+#: exactly these build-time fields, so it is equal for logically-identical corpora and can be
+#: compared across rebuilds and campaigns.
+_VOLATILE_CANDIDATE_FIELDS = ("source_claim_id", "retrieved_at", "verified_at", "review_due_at")
+
+
+def stable_projection(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """The manifest with build-time-volatile fields removed, for a cross-rebuild content hash."""
+    body = {k: v for k, v in manifest.items()
+            if k not in ("content_hash", "generated_at", "stable_hash")}
+    body["candidates"] = [
+        {k: v for k, v in candidate.items() if k not in _VOLATILE_CANDIDATE_FIELDS}
+        for candidate in body.get("candidates", [])
+    ]
+    return body
+
+
+def stable_hash(manifest: Dict[str, Any]) -> str:
+    """A content hash that is reproducible across independent rebuilds of the same corpus.
+
+    Excludes the import-time fields in :data:`_VOLATILE_CANDIDATE_FIELDS` (and the generation
+    timestamp), so two corpora with the same logical claims and the same target classification
+    hash equally even though their row ids and import timestamps differ.
+    """
+    canonical = json.dumps(stable_projection(manifest), sort_keys=True,
+                           separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def render_markdown(manifest: Dict[str, Any]) -> str:
     """A human-reviewable summary of the manifest. Structure only - no field values."""
     lines = [
@@ -690,6 +728,7 @@ def render_markdown(manifest: Dict[str, Any]) -> str:
         "",
         f"* manifest: `{manifest['manifest_version']}`",
         f"* content hash: `{manifest['content_hash']}`",
+        f"* stable hash: `{manifest.get('stable_hash', 'n/a')}` (reproducible across rebuilds)",
         f"* source: {manifest['source']['label']} - {manifest['source']['claims']} claims, "
         f"{manifest['source']['universities']} institutions, {manifest['source']['programmes']} programmes",
         f"* target: {manifest['target']['label']} - {manifest['target']['claims']} claims, "

@@ -9,6 +9,22 @@ type Dict = Record<string, any>;
 const READONLY = new Set(["id", "created_at", "updated_at", "slug", "impressions", "clicks", "reference"]);
 
 /**
+ * Per-resource columns the generic form must not submit, beyond the global READONLY set.
+ *
+ * Campaign 40: an account's email is a verified identity change (an ADMIN proposes it, the new
+ * mailbox confirms a single-use token), not a field on this form. The server refuses an email edit
+ * on PUT /admin/users/{id} with 409; the email identity columns are managed on the Identity screen,
+ * so this form shows them disabled and never sends them. The API is the control; this keeps the
+ * screen honest.
+ */
+const RESOURCE_READONLY: Record<string, Set<string>> = {
+  users: new Set([
+    "email", "email_verified_at", "pending_email", "pending_email_token_hash",
+    "pending_email_expires_at", "pending_email_requested_at", "pending_email_requested_by",
+  ]),
+};
+
+/**
  * Resources whose rows are decisions rather than content (F-2, F-4).
  *
  * The verification register is the evidence an entity's trust is derived from, so its rows cannot
@@ -181,9 +197,13 @@ function ConfidenceCell({ value }: { value?: string }) {
 function RecordEditor({ resource, record, creating, onClose, onSaved }: {
   resource: string; record: Dict; creating: boolean; onClose: () => void; onSaved: () => void;
 }) {
+  const ro = useMemo(
+    () => new Set<string>([...READONLY, ...(RESOURCE_READONLY[resource] ?? [])]),
+    [resource],
+  );
   const [form, setForm] = useState<Dict>(() => {
     const copy: Dict = {};
-    Object.entries(record).forEach(([k, v]) => { if (!READONLY.has(k) || creating === false) copy[k] = v; });
+    Object.entries(record).forEach(([k, v]) => { if (!ro.has(k) || creating === false) copy[k] = v; });
     return copy;
   });
   const [busy, setBusy] = useState(false);
@@ -201,7 +221,7 @@ function RecordEditor({ resource, record, creating, onClose, onSaved }: {
         payload = JSON.parse(rawText);
       } else {
         payload = {};
-        Object.entries(form).forEach(([k, v]) => { if (!READONLY.has(k)) payload[k] = v; });
+        Object.entries(form).forEach(([k, v]) => { if (!ro.has(k)) payload[k] = v; });
       }
       if (creating) await adminFetch(`/${resource}`, { method: "POST", body: JSON.stringify(payload) });
       else await adminFetch(`/${resource}/${record.id}`, { method: "PUT", body: JSON.stringify(payload) });
@@ -213,7 +233,7 @@ function RecordEditor({ resource, record, creating, onClose, onSaved }: {
     }
   };
 
-  const entries = Object.entries(form).filter(([k]) => !READONLY.has(k) || k === "id");
+  const entries = Object.entries(form).filter(([k]) => !ro.has(k) || k === "id");
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40" onClick={onClose}>
@@ -233,7 +253,7 @@ function RecordEditor({ resource, record, creating, onClose, onSaved }: {
           <button type="button" onClick={() => setRaw(false)}
             className={`rounded-lg px-3 py-1.5 text-xs font-bold ${raw ? "bg-slate-100 text-slate-600" : "bg-brand-800 text-white"}`}>Form</button>
           <button type="button"
-            onClick={() => { setRawText(JSON.stringify(Object.fromEntries(Object.entries(form).filter(([k]) => !READONLY.has(k))), null, 2)); setRaw(true); }}
+            onClick={() => { setRawText(JSON.stringify(Object.fromEntries(Object.entries(form).filter(([k]) => !ro.has(k))), null, 2)); setRaw(true); }}
             className={`rounded-lg px-3 py-1.5 text-xs font-bold ${raw ? "bg-brand-800 text-white" : "bg-slate-100 text-slate-600"}`}>Raw JSON</button>
         </div>
 
@@ -245,7 +265,7 @@ function RecordEditor({ resource, record, creating, onClose, onSaved }: {
         ) : (
           <div className="mt-4 space-y-3">
             {entries.map(([key, value]) => (
-              <Field key={key} name={key} value={value} disabled={READONLY.has(key)} onChange={(v) => set(key, v)} />
+              <Field key={key} name={key} value={value} disabled={ro.has(key)} onChange={(v) => set(key, v)} />
             ))}
           </div>
         )}

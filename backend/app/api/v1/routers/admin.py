@@ -606,7 +606,8 @@ def update_settings(payload: Dict[str, Any], db: Session = Depends(get_db),
 # Columns that must never appear in an API response. Keyed by model so that adding a resource
 # to RESOURCES cannot silently leak a new secret: a model without an entry keeps every column.
 SECRET_COLUMNS: Dict[Any, frozenset] = {
-    User: frozenset({"password_hash", "mfa_secret", "mfa_recovery_codes"}),
+    User: frozenset({"password_hash", "mfa_secret", "mfa_recovery_codes",
+                     "pending_email_token_hash"}),
 }
 
 
@@ -727,6 +728,11 @@ ACCOUNT_AUTHORITY_COLUMNS = frozenset({"role", "is_active", "password", "passwor
 ACCOUNT_SECURITY_COLUMNS = frozenset({
     "mfa_secret", "mfa_confirmed_at", "mfa_recovery_codes", "mfa_last_used_step",
     "failed_login_count", "locked_until", "password_hash",
+    # Email identity is a verified change (Campaign 40): these columns are written only by
+    # app/services/identity.py. A form must never be able to stamp an address as verified, plant a
+    # pending proposal, or rewrite the stored token hash.
+    "email_verified_at", "pending_email", "pending_email_token_hash",
+    "pending_email_expires_at", "pending_email_requested_at", "pending_email_requested_by",
 })
 
 
@@ -766,6 +772,23 @@ def _assert_account_authority(resource: str, payload: Dict[str, Any], user: User
         raise HTTPException(
             400,
             "an account cannot change its own role or activity; another administrator must do it",
+        )
+
+
+def _refuse_direct_email_edit(resource: str, payload: Dict[str, Any]) -> None:
+    """Email is a verified identity change, never a field on the user-edit form (Campaign 40).
+
+    Before this, ``PUT /admin/users/{id}`` accepted ``{"email": "attacker@example.com"}`` and set the
+    login identifier immediately - no proof the address belonged to the account, reachable by any
+    staff role. All email changes now go through ``app/services/identity.py`` (pending + token), so
+    the generic form refuses one outright and says where it moved to.
+    """
+    if resource == "users" and "email" in payload:
+        raise HTTPException(
+            409,
+            "changing an account's email is a verified identity change; use "
+            "POST /admin/identity/users/{id}/email-change (an administrator proposes the address, "
+            "the new mailbox confirms a single-use token, then the email is replaced).",
         )
 
 
@@ -1039,6 +1062,7 @@ def update_row(resource: str, row_id: int, payload: Dict[str, Any], db: Session 
     if not row:
         raise HTTPException(404, "Not found")
     _assert_account_authority(resource, payload, user, target=row)
+    _refuse_direct_email_edit(resource, payload)
     if model is User and payload.get("password"):
         from app.core.security import hash_password
         _assert_credential_authority(user, row)

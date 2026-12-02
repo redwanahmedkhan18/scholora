@@ -390,11 +390,11 @@ def test_the_real_alembic_graph_is_the_expected_shape():
     versions = REPO_ROOT / "backend" / "alembic" / "versions"
     problems = graph.check(
         versions,
-        expect_head="e7f8a9b0c1d2",
+        expect_head="f1a2b3c4d5e6",
         baseline="a7b8c9d0e1f2",
         required=("b8c9d0e1f2a3", "c9d0e1f2a3b4", "d7e8f9a0b1c2",
                   "d9e0f1a2b3c4", "e1f2a3b4c5d6", "f2a3b4c5d6e7", "a3b4c5d6e7f8", "b4c5d6e7f8a9",
-                  "c5d6e7f8a9b0", "d6e7f8a9b0c1", "e7f8a9b0c1d2"),
+                  "c5d6e7f8a9b0", "d6e7f8a9b0c1", "e7f8a9b0c1d2", "f1a2b3c4d5e6"),
     )
     assert problems == [], problems
 

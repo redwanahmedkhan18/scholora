@@ -31,7 +31,7 @@ from app.core.deps import require_reviewer, require_role
 from app.models.crm import AuditLog, DataVerification, ImportBatch, ImportRow, User
 from app.models.education import Country, Program, University
 from app.services import email as email_service
-from app.services import email_templates, importer, readiness, retrieval, source_verification
+from app.services import email_templates, identity, importer, readiness, retrieval, source_verification
 
 router = APIRouter()
 
@@ -1170,3 +1170,102 @@ def admissions_monitor_run(limit: int = Query(default=5, ge=1, le=25),
            status=result.get("status"), checked=result.get("checked"))
     db.commit()
     return result
+
+
+# -------------------------------------------------------------------- identity & email change
+# Campaign 40. Email is a login identifier, so replacing it is a verified identity change, not a
+# form field. These ADMIN-only routes inventory accounts, propose a change (pending + token to the
+# new mailbox), and cancel one. The confirmation half is public (it is proved by the token, not a
+# session) and lives in public.py. None of these routes changes a role, password, MFA or status.
+
+
+class EmailChangeIn(BaseModel):
+    email: str
+
+
+def _identity_row(u: User) -> Dict[str, Any]:
+    """Admin-facing identity metadata. Never includes a token or any secret."""
+    status = identity.identity_status(u)
+    return {
+        "id": u.id,
+        "email": u.email,
+        "email_verified_at": S._dt(u.email_verified_at),
+        "pending_email": u.pending_email,
+        "pending_email_expires_at": S._dt(u.pending_email_expires_at),
+        "pending_email_requested_by": u.pending_email_requested_by,
+        "role": u.role,
+        "is_active": u.is_active,
+        "mfa_enrolled": bool(u.mfa_confirmed_at),
+        "identity_status": status,
+        "needs_attention": status != "verified",
+    }
+
+
+@router.get("/identity/accounts")
+def identity_accounts(role: Optional[str] = None, status: Optional[str] = None,
+                      needs_attention: bool = False, db: Session = Depends(get_db),
+                      user: User = Depends(require_role("ADMIN"))):
+    """Inventory accounts by identity state. Facts only - it never guesses which are 'placeholders'.
+
+    ``identity_status`` is recorded, not inferred: ``verified`` (an address confirmed through the
+    token flow), ``pending_verification`` (a proposal awaiting the new mailbox), or ``unverified``
+    (no confirmed address). Which of those are *placeholders* is an owner judgement, not a domain guess.
+    """
+    stmt = select(User)
+    if role:
+        stmt = stmt.where(User.role == role)
+    if status == "active":
+        stmt = stmt.where(User.is_active.is_(True))
+    elif status == "inactive":
+        stmt = stmt.where(User.is_active.is_(False))
+    rows = db.execute(stmt.order_by(User.id)).scalars().all()
+    items = [_identity_row(u) for u in rows]
+    if needs_attention:
+        items = [i for i in items if i["needs_attention"]]
+    return {
+        "counts": {
+            "total": len(rows),
+            "needs_attention": sum(1 for u in rows if identity.identity_status(u) != "verified"),
+            "pending": sum(1 for u in rows if u.pending_email),
+            "unverified": sum(1 for u in rows if identity.identity_status(u) == "unverified"),
+        },
+        "items": items,
+        "note": ("Each change is an individual, verified operation. There is no bulk email replace. "
+                 "An address is only replaced after the new mailbox confirms a single-use token."),
+    }
+
+
+@router.get("/identity/accounts/{user_id}")
+def identity_account(user_id: int, db: Session = Depends(get_db),
+                     user: User = Depends(require_role("ADMIN"))):
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    return _identity_row(target)
+
+
+@router.post("/identity/users/{user_id}/email-change")
+def identity_start_email_change(user_id: int, body: EmailChangeIn,
+                                db: Session = Depends(get_db),
+                                user: User = Depends(require_role("ADMIN"))):
+    """Propose a new email for one account. The current address stays authoritative until confirmed."""
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    try:
+        return identity.start_change(db, target=target, new_email=body.email, actor=user)
+    except identity.EmailChangeError as exc:
+        raise HTTPException(409 if exc.code in ("duplicate_email", "unchanged") else 400,
+                            exc.message) from None
+
+
+@router.delete("/identity/users/{user_id}/email-change")
+def identity_cancel_email_change(user_id: int, db: Session = Depends(get_db),
+                                 user: User = Depends(require_role("ADMIN"))):
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    try:
+        return identity.cancel_change(db, target=target, actor=user)
+    except identity.EmailChangeError as exc:
+        raise HTTPException(409, exc.message) from None

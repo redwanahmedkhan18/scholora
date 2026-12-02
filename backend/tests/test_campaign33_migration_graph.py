@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 VERSIONS = Path(__file__).resolve().parent.parent / "alembic" / "versions"
-HEAD = "e7f8a9b0c1d2"
+HEAD = "f1a2b3c4d5e6"
 
 
 def _revisions() -> dict[str, str | None]:
@@ -58,3 +58,5 @@ def test_the_campaign_27_additions_are_chained_in_order():
     assert graph.get("c5d6e7f8a9b0") == "b4c5d6e7f8a9"
     assert graph.get("d6e7f8a9b0c1") == "c5d6e7f8a9b0"
     assert graph.get("e7f8a9b0c1d2") == "d6e7f8a9b0c1"
+    # Campaign 40: verified email-change columns on top of the Campaign 27 head.
+    assert graph.get("f1a2b3c4d5e6") == "e7f8a9b0c1d2"
