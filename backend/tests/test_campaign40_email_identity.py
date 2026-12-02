@@ -194,6 +194,12 @@ def test_a_newer_proposal_invalidates_the_older_token(client, api, auth, capture
     client.post(f"{api}/admin/identity/users/{u.id}/email-change", headers=auth,
                 json={"email": "first@example.test"})
     old = _token_from(captured, "first@example.test")
+    # A valid second proposal is a secure resend and is rate-limited for a minute; age the first
+    # proposal so this models an administrator re-issuing after that minute (the point of the test).
+    db.expire_all()
+    row = db.get(User, u.id)
+    row.pending_email_requested_at = row.pending_email_requested_at - timedelta(minutes=2)
+    db.commit()
     client.post(f"{api}/admin/identity/users/{u.id}/email-change", headers=auth,
                 json={"email": "second@example.test"})
     assert client.post(f"{api}/auth/email-change/confirm", json={"token": old}).status_code == 400
@@ -348,3 +354,39 @@ def test_proposal_link_origin_ignores_malicious_host_header(client, api, auth, c
     origin = settings.public_site_url.rstrip("/")
     assert f"{origin}/verify-email?token=" in msg["text"], msg["text"]
     assert "evil.example" not in msg["text"], "Host header must not influence the link origin"
+
+
+def test_proposal_reports_delivery_failure_honestly(client, api, auth, db, monkeypatch):
+    """When email delivery is not configured, the proposal is recorded but the response says so
+    truthfully (verification_sent=False with an actionable reason) and sends nothing."""
+    sent: list = []
+    monkeypatch.setattr(email_service, "configured", lambda: False)
+    monkeypatch.setattr(email_service, "send", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(email_service, "status",
+                        lambda: {"configured": False,
+                                 "reason": "Not configured: set SMTP_HOST, SMTP_USER, SMTP_PASSWORD."})
+    u = _mk_user(db, email="nodeliv@example.test")
+    res = client.post(f"{api}/admin/identity/users/{u.id}/email-change", headers=auth,
+                      json={"email": "nodeliv-new@example.test"})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["verification_sent"] is False
+    assert body["delivery"]["sent"] is False
+    assert body["delivery"]["configured"] is False
+    assert body["delivery"]["reason"] and "SMTP" in body["delivery"]["reason"]
+    assert sent == [], "no email must be attempted when delivery is not configured"
+    # The pending row is kept so a later re-propose can resend once SMTP is fixed.
+    db.expire_all()
+    assert db.get(User, u.id).pending_email == "nodeliv-new@example.test"
+
+
+def test_repropose_is_rate_limited(client, api, auth, captured, db):
+    """A second proposal for the same account within a minute is refused (429), so re-propose
+    cannot become a mail-bomb or token-churn loop."""
+    u = _mk_user(db, email="ratelimit@example.test")
+    r1 = client.post(f"{api}/admin/identity/users/{u.id}/email-change", headers=auth,
+                     json={"email": "ratelimit-new@example.test"})
+    assert r1.status_code == 200, r1.text
+    r2 = client.post(f"{api}/admin/identity/users/{u.id}/email-change", headers=auth,
+                     json={"email": "ratelimit-new2@example.test"})
+    assert r2.status_code == 429, r2.text

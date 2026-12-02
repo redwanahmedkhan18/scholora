@@ -40,6 +40,12 @@ from app.services import email as email_service
 #: out, long enough that an owner reading their mail on another device can still finish.
 PENDING_EMAIL_TTL = timedelta(hours=24)
 
+#: Minimum gap between two proposals for the same account. A re-propose IS the secure resend
+#: (it rotates the token and re-sends), but it must not become a way for an administrator to
+#: mail-bomb an address or to reset a token in a tight loop. Existing pending data is reused -
+#: no new table or cache is introduced.
+PENDING_EMAIL_MIN_RESEND_INTERVAL = timedelta(seconds=60)
+
 #: A permissive but real single-address check. We do not try to be an RFC parser; we require a
 #: plausible ``local@domain.tld`` with no spaces, angle brackets, commas or control characters, which
 #: is what stops header/string injection through the stored address.
@@ -119,6 +125,17 @@ def start_change(db: Session, *, target: User, new_email: str, actor: User,
 
     token = _new_token(target.id)
     now = _now()
+
+    # Rate limit a re-propose: it is the resend path, so guard it against rapid repeats while
+    # still allowing an administrator to re-issue after they have fixed email delivery.
+    if (target.pending_email and target.pending_email_requested_at
+            and (now - target.pending_email_requested_at) < PENDING_EMAIL_MIN_RESEND_INTERVAL):
+        raise EmailChangeError(
+            "rate_limited",
+            "A verification request was created for this account less than a minute ago. "
+            "Wait a moment before trying again.",
+        )
+
     target.pending_email = address
     target.pending_email_token_hash = _token_hash(target.id, token)
     target.pending_email_requested_at = now
@@ -134,11 +151,23 @@ def start_change(db: Session, *, target: User, new_email: str, actor: User,
 
     verification_sent = _send_verification(target_email=target.email, new_email=address,
                                             token=token, base_url=base_url)
+    # Report delivery honestly and actionably. "Sent" is only ever "the mail server accepted it";
+    # when delivery is off, the reason names the missing SMTP settings so an administrator knows
+    # exactly what to fix - and the pending row is kept so a later re-propose can resend.
+    configured = email_service.configured()
+    reason = ""
+    if not verification_sent:
+        try:
+            reason = email_service.status().get("reason") or (
+                "The mail server did not accept the message.")
+        except Exception:  # noqa: BLE001 - status() is best-effort and must never mask the send result
+            reason = "The mail server did not accept the message."
     return {
         "status": "pending_verification",
         "pending_email": address,
         "expires_at": target.pending_email_expires_at.isoformat(),
         "verification_sent": verification_sent,
+        "delivery": {"sent": verification_sent, "configured": configured, "reason": reason or None},
         "note": ("The current email stays authoritative until the new address confirms the token. "
                  "No role, password, MFA or account-status change is made by an email change."),
     }
@@ -274,5 +303,5 @@ def _notify_change(*, target_email: str, new_email: str) -> None:
 
 __all__ = [
     "EmailChangeError", "normalize_email", "validate_email", "start_change", "cancel_change",
-    "confirm_change", "identity_status", "PENDING_EMAIL_TTL",
+    "confirm_change", "identity_status", "PENDING_EMAIL_TTL", "PENDING_EMAIL_MIN_RESEND_INTERVAL",
 ]

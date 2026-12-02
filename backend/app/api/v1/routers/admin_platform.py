@@ -1259,8 +1259,9 @@ def identity_start_email_change(user_id: int, body: EmailChangeIn,
         return identity.start_change(db, target=target, new_email=body.email, actor=user,
                                      base_url=settings.public_site_url)
     except identity.EmailChangeError as exc:
-        raise HTTPException(409 if exc.code in ("duplicate_email", "unchanged") else 400,
-                            exc.message) from None
+        code = 409 if exc.code in ("duplicate_email", "unchanged") else (
+            429 if exc.code == "rate_limited" else 400)
+        raise HTTPException(code, exc.message) from None
 
 
 @router.delete("/identity/users/{user_id}/email-change")
