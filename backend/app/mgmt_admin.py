@@ -40,6 +40,7 @@ from typing import Optional
 
 from sqlalchemy import select, text
 
+from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.passwords import password_policy_error
 from app.core.security import hash_password
@@ -439,6 +440,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                       or args.reset_mfa or args.set_role or args.contact is not None
                       or (args.revoke_published_secrets and not args.dry_run))
         if writes:
+            # The CLI can create administrators and rotate passwords, which is every bit as
+            # security-sensitive as serving a request. A production deployment must not perform
+            # those writes while its signing key is missing, empty or a published placeholder, so
+            # the same guard the web tier runs at startup also runs here. Read-only inspection
+            # (`--show-target`, `--list`, `--email-status`) is deliberately *not* gated: an
+            # operator must be able to diagnose a broken deployment before fixing it.
+            settings.validate_deployment()
             require_target(db, args.expect_target)
         if args.list:
             return cmd_list(db)
