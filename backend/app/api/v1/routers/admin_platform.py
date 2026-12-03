@@ -115,34 +115,36 @@ def test_integration(target: str, db: Session = Depends(get_db),
     try:
         if target == "smtp":
             state = email_service.status()
+            label = f"Email ({state.get('provider', 'smtp')})"
             if not state["configured"]:
-                return _fail("Email (SMTP)", state["reason"] or "SMTP is not configured.",
+                return _fail(label, state["reason"] or "Email is not configured.",
                              status=state)
             if not body or not body.get("to"):
                 probe = email_service.verify_connection()
                 if probe.ok:
-                    return _ok("Email (SMTP)",
-                               f"Connected to {state['host']}:{state['port']} over "
-                               f"{state['security']} as {state['username']}. "
-                               "Send a test message to confirm delivery end to end.",
+                    where = (state.get("api_base") if state.get("transport") == "https"
+                             else f"{state['host']}:{state['port']} over {state['security']}")
+                    return _ok(label,
+                               f"Connected to {where} as {state['username']}. "
+                               "No email was sent. Use the delivery test to confirm the last mile.",
                                status=state)
-                return _fail("Email (SMTP)", probe.error or "connection failed", status=state)
+                return _fail(label, probe.error or "connection failed", status=state)
 
             requested = str(body.get("to") or "").strip().lower()
             if requested != (user.email or "").strip().lower():
                 # No open relay: the owner verifies their own mailbox, nobody else's.
-                return _fail("Email (SMTP)",
+                return _fail(label,
                              "A test message can only be sent to your own account address "
                              f"({user.email}).")
             rendered = email_templates.test_message(to=user.email, triggered_by=user.email)
             sent = email_service.send(user.email, rendered.subject, rendered.text, rendered.html)
             if sent.ok:
-                return _ok("Email (SMTP)",
-                           f"The mail server accepted the message for "
+                return _ok(label,
+                           f"The provider accepted the message for "
                            f"{email_service.mask_email(user.email)} on attempt {sent.attempts}. "
                            "Check that mailbox (and its spam folder) to confirm the last mile.",
                            status=state, attempts=sent.attempts)
-            return _fail("Email (SMTP)", sent.error or "send failed",
+            return _fail(label, sent.error or "send failed",
                          status=state, attempts=sent.attempts)
 
         if target == "whatsapp":

@@ -133,9 +133,11 @@ export function PlatformConfig() {
   const TESTS: Dict = {
     whatsapp: [["whatsapp", "Test WhatsApp"]],
     meta: [["meta_capi", "Test Conversions API"], ["facebook_page", "Test page token"]],
-    // Verifies the connection and the App Password without sending anything (no body).
-    // To prove the last mile, run `python -m app.mgmt_admin --send-test-email you@example.org`.
-    email: [["smtp", "Test SMTP"]],
+    // Verifies the selected transport (SMTP credentials or the Gmail API OAuth token) without
+    // sending anything when no recipient is given (no body). To prove the last mile, use the
+    // delivery test with your own address, or
+    // `python -m app.mgmt_admin --send-test-email you@example.org` from an operator shell.
+    email: [["smtp", "Test email"]],
     llm: [["grok", "Test Grok"], ["mistral", "Test Mistral"], ["gemini", "Test Gemini"]],
     embeddings: [["embeddings", "Test embeddings"]],
   };

@@ -1,8 +1,9 @@
 """Application configuration (12-factor, env-driven)."""
 import ipaddress
 from functools import lru_cache
-from typing import List
+from typing import Dict, List
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.origins import require_public_origin
@@ -21,6 +22,11 @@ INSECURE_SECRETS = frozenset({
     "secret",
     "password",
 })
+
+
+#: The transports ``EMAIL_PROVIDER`` may select. Exactly these two, lower-case, nothing else:
+#: the dispatcher must never guess a provider from which credentials happen to be present.
+VALID_EMAIL_PROVIDERS = frozenset({"smtp", "gmail_api"})
 
 
 def normalize_origin(raw: str) -> str:
@@ -156,6 +162,43 @@ class Settings(BaseSettings):
     smtp_timeout_seconds: float = 10.0   # connect + per-command socket timeout
     smtp_max_retries: int = 2            # additional attempts for transient failures only
     smtp_enabled: bool = True            # kill switch, separate from credentials
+
+    # --- provider selection + Gmail API (HTTPS) -----------------------------
+    # Render's Free plan blocks all outbound SMTP ports (smtp.gmail.com:587 fails with
+    # "Network is unreachable"). The Gmail API sends over HTTPS (443), which is allowed.
+    # EMAIL_PROVIDER chooses the transport explicitly; it defaults to "smtp" so nothing
+    # changes for an existing deployment. There is deliberately no gmail->smtp auto-fallback:
+    # that would silently recreate the Render failure and hide the real delivery status.
+    email_provider: str = "smtp"        # "smtp" | "gmail_api"
+
+    # A malformed dashboard value in either numeric Gmail setting must degrade *email*, not stop
+    # the whole API from importing: a Render typo ("GMAIL_TIMEOUT_SECONDS=15s") previously raised
+    # a pydantic ValidationError during Settings construction, which is a boot failure, whereas
+    # the SMTP knobs tolerate the same mistake. Malformed values therefore fall back to the
+    # documented default and the selected provider stays usable; nothing secret is involved.
+    @field_validator("gmail_timeout_seconds", "gmail_max_retries", mode="before")
+    @classmethod
+    def _tolerant_gmail_number(cls, value: object, info) -> object:  # noqa: ANN001 - pydantic hook
+        defaults = {"gmail_timeout_seconds": 15.0, "gmail_max_retries": 2}
+        if isinstance(value, bool) or value is None:
+            return defaults[info.field_name]
+        if isinstance(value, (int, float)):
+            return value
+        text = str(value).strip()
+        try:
+            return float(text) if info.field_name == "gmail_timeout_seconds" else int(text)
+        except (TypeError, ValueError):
+            return defaults[info.field_name]
+
+    gmail_client_id: str = ""
+    gmail_client_secret: str = ""
+    gmail_refresh_token: str = ""       # from the owner's one-time OAuth consent
+    gmail_sender_email: str = ""         # the Gmail mailbox that granted consent
+    gmail_from_name: str = ""            # defaults to APP_NAME ("Scholara")
+    gmail_token_uri: str = "https://oauth2.googleapis.com/token"
+    gmail_api_base: str = "https://gmail.googleapis.com/gmail/v1"
+    gmail_timeout_seconds: float = 15.0
+    gmail_max_retries: int = 2
 
     facebook_page_id: str = ""
     facebook_page_access_token: str = ""
@@ -445,6 +488,86 @@ class Settings(BaseSettings):
     @property
     def smtp_configured(self) -> bool:
         return bool(self._effective("smtp_enabled")) and not self.smtp_missing
+
+    # ---- Gmail API (HTTPS) transport --------------------------------------
+    @property
+    def email_provider_raw(self) -> str:
+        """The configured value, normalised but *not* validated."""
+        return str(self._effective("email_provider") or "").strip().lower()
+
+    @property
+    def email_provider_active(self) -> str:
+        """The selected transport. Unknown values fall back to the safe default (smtp)."""
+        value = self.email_provider_raw
+        return value if value in VALID_EMAIL_PROVIDERS else "smtp"
+
+    @property
+    def email_provider_warning(self) -> str:
+        """A secret-free complaint when EMAIL_PROVIDER holds an unrecognised value.
+
+        The transport still degrades to "smtp" (never to a silent gmail->smtp swap, and never to
+        an exception at request time), but a typo like ``EMAIL_PROVIDER=gmail`` used to be purely
+        silent: on Render Free that means mail is routed to a port the platform firewalls, so the
+        only symptom is a failed verification email much later. The value itself is deliberately
+        not echoed back - an operator who pasted the wrong string into the wrong variable should
+        not have it copied into a log.
+        """
+        raw = self.email_provider_raw
+        if raw and raw not in VALID_EMAIL_PROVIDERS:
+            return ("EMAIL_PROVIDER holds an unrecognised value; using the smtp transport instead. "
+                    "Set it to exactly 'gmail_api' or 'smtp'.")
+        return ""
+
+    @property
+    def gmail_credentials(self) -> Dict[str, str]:
+        """The three OAuth values, with dashboard-pasted whitespace removed.
+
+        A refresh token copied out of a browser or a terminal nearly always arrives with a trailing
+        newline, and a Render "Edit variable" field will happily keep one. Pydantic stores it
+        verbatim, so the presence check passed (the value was not empty) while the token request
+        sent ``" <secret>\\n"`` and Google answered ``invalid_grant`` - reported as "the refresh
+        token was revoked, expired, or the client id/secret is wrong", which sends the owner off to
+        rotate healthy credentials. Stripping here makes what is *sent* match what was *meant*; the
+        raw value stays untouched on ``Settings`` so nothing is lost.
+        """
+        return {
+            "client_id": str(self._effective("gmail_client_id") or "").strip(),
+            "client_secret": str(self._effective("gmail_client_secret") or "").strip(),
+            "refresh_token": str(self._effective("gmail_refresh_token") or "").strip(),
+        }
+
+    @property
+    def gmail_sender_address(self) -> str:
+        return str(self._effective("gmail_sender_email") or "").strip()
+
+    @property
+    def gmail_sender_name(self) -> str:
+        return str(self._effective("gmail_from_name") or self.app_name or "Scholara").strip()
+
+    @property
+    def gmail_missing(self) -> List[str]:
+        """Keys still needed for the Gmail API transport (names only, never values)."""
+        missing: List[str] = []
+        if not str(self._effective("gmail_client_id") or "").strip():
+            missing.append("GMAIL_CLIENT_ID")
+        if not str(self._effective("gmail_client_secret") or "").strip():
+            missing.append("GMAIL_CLIENT_SECRET")
+        if not str(self._effective("gmail_refresh_token") or "").strip():
+            missing.append("GMAIL_REFRESH_TOKEN")
+        if not str(self._effective("gmail_sender_email") or "").strip():
+            missing.append("GMAIL_SENDER_EMAIL")
+        return missing
+
+    @property
+    def gmail_configured(self) -> bool:
+        return not self.gmail_missing
+
+    @property
+    def email_configured(self) -> bool:
+        """Whether the *selected* provider has everything it needs."""
+        if self.email_provider_active == "gmail_api":
+            return self.gmail_configured
+        return self.smtp_configured
 
     @property
     def is_postgres(self) -> bool:
