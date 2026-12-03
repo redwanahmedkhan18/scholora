@@ -33,6 +33,7 @@ from email.utils import formataddr, make_msgid
 from typing import Any, Dict, List, Optional
 
 from app.core.config import settings
+from app.services import email_gmail
 
 log = logging.getLogger(__name__)
 
@@ -102,20 +103,49 @@ def mask_email(address: Optional[str]) -> str:
 
 
 def missing_settings() -> List[str]:
-    """Names of the settings that still need a value (never their contents)."""
+    """Names of the settings the *selected* provider still needs (never their contents)."""
+    if settings.email_provider_active == "gmail_api":
+        return list(settings.gmail_missing)
     return list(settings.smtp_missing)
 
 
+def provider() -> str:
+    """The active transport: "smtp" (default) or "gmail_api"."""
+    return settings.email_provider_active
+
+
 def configured() -> bool:
-    return bool(settings.smtp_configured)
+    return bool(settings.email_configured)
 
 
 def status() -> Dict[str, Any]:
     """Safe configuration diagnostics for the admin UI, the CLI and the startup log.
 
-    Contains no password, no full username and no connection string. ``reason`` explains why
-    email is off, so "nothing is being sent" is never a mystery.
+    Contains no password, no full username, no OAuth secret and no connection string. ``reason``
+    explains why email is off, so "nothing is being sent" is never a mystery.
     """
+    if provider() == "gmail_api":
+        gm = email_gmail.status()
+        return {
+            "provider": "gmail_api",
+            "configured": gm["configured"],
+            "enabled": True,
+            "reason": gm["reason"],
+            "missing": gm["missing"],
+            "host": None,
+            "port": None,
+            "port_valid": True,
+            "security": "https",
+            "transport": "https",
+            "api_base": gm["api_base"],
+            "username": gm["sender"],
+            "from_address": gm["sender"],
+            "from_name": gm["from_name"],
+            "timeout_seconds": gm["timeout_seconds"],
+            "max_retries": gm["max_retries"],
+            "verify_certificates": True,
+            "provider_warning": settings.email_provider_warning,
+        }
     missing = missing_settings()
     reason = ""
     if not settings.smtp_enabled:
@@ -123,6 +153,7 @@ def status() -> Dict[str, Any]:
     elif missing:
         reason = f"Not configured: set {', '.join(missing)}."
     return {
+        "provider": "smtp",
         "configured": configured(),
         "enabled": bool(settings.smtp_enabled),
         "reason": reason,
@@ -131,12 +162,14 @@ def status() -> Dict[str, Any]:
         "port": settings.smtp_port,
         "port_valid": settings.smtp_port_is_valid,
         "security": "ssl" if settings.smtp_ssl else ("starttls" if settings.smtp_use_tls else "none"),
+        "transport": "smtp",
         "username": mask_email(settings.smtp_login) or None,
         "from_address": settings.smtp_sender_email or None,
         "from_name": settings.smtp_sender_name,
         "timeout_seconds": settings.smtp_timeout_seconds,
         "max_retries": settings.smtp_max_retries,
         "verify_certificates": True,
+        "provider_warning": settings.email_provider_warning,
     }
 
 
@@ -148,10 +181,12 @@ def build_message(to: str, subject: str, text: str, html: Optional[str] = None,
     Plain text is not optional: it is what a screen reader, a plain-text client and the
     spam filters all read first.
     """
-    sender_email = settings.smtp_sender_email
-    sender_name = settings.smtp_sender_name
+    sender_email = (settings.gmail_sender_address if provider() == "gmail_api"
+                    else settings.smtp_sender_email)
+    sender_name = (settings.gmail_sender_name if provider() == "gmail_api"
+                   else settings.smtp_sender_name)
     if not sender_email:
-        raise EmailNotConfigured("No sender address is configured (SMTP_FROM_EMAIL).")
+        raise EmailNotConfigured("No sender address is configured.")
 
     message = EmailMessage()
     message["Subject"] = subject
@@ -170,12 +205,16 @@ def build_message(to: str, subject: str, text: str, html: Optional[str] = None,
 def _scrub(text: Any) -> str:
     """Remove anything credential-shaped from text that is about to be logged or returned."""
     value = str(text or "")
-    password = settings.smtp_password or ""
-    if password and password in value:
-        value = value.replace(password, "***")
+    for secret in (settings.smtp_password, settings.gmail_client_secret,
+                   settings.gmail_refresh_token):
+        if secret and secret in value:
+            value = value.replace(secret, "***")
     login = settings.smtp_login or ""
     if login and login in value:
         value = value.replace(login, mask_email(login))
+    gmail_sender = settings.gmail_sender_address or ""
+    if gmail_sender and gmail_sender in value:
+        value = value.replace(gmail_sender, mask_email(gmail_sender))
     return value[:400]
 
 
@@ -244,7 +283,7 @@ def _server() -> smtplib.SMTP:
     return server
 
 
-def verify_connection() -> DeliveryResult:
+def _verify_smtp() -> DeliveryResult:
     """Prove the configuration works without sending anything (admin test action)."""
     started = time.monotonic()
     try:
@@ -301,8 +340,8 @@ def _classify_send_error(exc: Exception) -> EmailError:
     return EmailPermanentError(_scrub(f"{type(exc).__name__}: {exc}"))
 
 
-def send(to: str, subject: str, text: str, html: Optional[str] = None,
-         *, reply_to: Optional[str] = None) -> DeliveryResult:
+def _send_smtp(to: str, subject: str, text: str, html: Optional[str] = None,
+               *, reply_to: Optional[str] = None) -> DeliveryResult:
     """Send one message, retrying only transient failures.
 
     Returns a ``DeliveryResult``; raises nothing for a delivery failure. The caller decides
@@ -361,3 +400,62 @@ def send(to: str, subject: str, text: str, html: Optional[str] = None,
     log.warning("email: gave up after %d attempts to %s - %s", attempts, mask_email(to), last_error)
     return DeliveryResult(ok=False, attempts=attempts, error=last_error,
                           detail={"exhausted": True})
+
+
+# --------------------------------------------------------------------------- provider dispatch
+def _send_gmail(to: str, subject: str, text: str, html: Optional[str] = None,
+                *, reply_to: Optional[str] = None) -> DeliveryResult:
+    """Send one message through the Gmail API (HTTPS), retrying only transient failures."""
+    if not configured():
+        reason = status()["reason"] or "Email delivery is not configured."
+        log.info("email(gmail): not sending to %s - %s", mask_email(to), reason)
+        return DeliveryResult(ok=False, attempts=0, error=reason, detail={"skipped": True})
+
+    message = build_message(to, subject, text, html, reply_to=reply_to)
+    raw = message.as_bytes()
+    attempts_allowed = 1 + max(0, int(settings.gmail_max_retries or 0))
+    last_error = "unknown error"
+    attempts = 0
+
+    for attempt in range(1, attempts_allowed + 1):
+        attempts = attempt
+        outcome = email_gmail.send(to=to, mime_bytes=raw)
+        if outcome.ok:
+            log.info("email(gmail): accepted %r for %s on attempt %d",
+                     subject[:80], mask_email(to), attempt)
+            return DeliveryResult(ok=True, attempts=attempt, message_id=outcome.message_id,
+                                  detail=outcome.detail)
+        last_error = _scrub(outcome.error or "Gmail API failure")
+        if outcome.not_configured:
+            return DeliveryResult(ok=False, attempts=attempt, error=last_error,
+                                  detail={"not_configured": True})
+        if outcome.permanent:
+            log.warning("email(gmail): permanent failure to %s - %s", mask_email(to), last_error)
+            return DeliveryResult(ok=False, attempts=attempt, error=last_error,
+                                  detail={"permanent": True})
+        if attempt < attempts_allowed:
+            delay = RETRY_BACKOFF_SECONDS[min(attempt - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
+            log.info("email(gmail): attempt %d failed (%s); retrying in %.1fs",
+                     attempt, last_error, delay)
+            time.sleep(delay)
+
+    log.warning("email(gmail): gave up after %d attempts to %s - %s",
+                attempts, mask_email(to), last_error)
+    return DeliveryResult(ok=False, attempts=attempts, error=last_error,
+                          detail={"exhausted": True})
+
+
+def send(to: str, subject: str, text: str, html: Optional[str] = None,
+         *, reply_to: Optional[str] = None) -> DeliveryResult:
+    """Send one message through the selected provider. The single application-facing entry point."""
+    if provider() == "gmail_api":
+        return _send_gmail(to, subject, text, html, reply_to=reply_to)
+    return _send_smtp(to, subject, text, html, reply_to=reply_to)
+
+
+def verify_connection() -> DeliveryResult:
+    """Prove the selected provider's configuration/credentials WITHOUT sending a message."""
+    if provider() == "gmail_api":
+        outcome = email_gmail.verify()
+        return DeliveryResult(ok=outcome.ok, attempts=1, error=outcome.error, detail=outcome.detail)
+    return _verify_smtp()

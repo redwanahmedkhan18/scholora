@@ -146,7 +146,9 @@ OVERRIDABLE: Dict[str, Overridable] = {o.key: o for o in [
 GROUP_LABELS = {
     "whatsapp": "WhatsApp Business",
     "meta": "Meta / Facebook",
-    "email": "Outbound email (SMTP)",
+    # The group is the *email transport*, not SMTP: EMAIL_PROVIDER may select the Gmail API over
+    # HTTPS, so labelling the panel "SMTP" misdirects an operator mid-activation.
+    "email": "Outbound email",
     "llm": "Assistant model",
     "embeddings": "Embeddings",
     "retrieval": "Retrieval tuning",

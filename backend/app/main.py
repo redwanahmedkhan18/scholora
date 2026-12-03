@@ -3,6 +3,7 @@ import logging
 import re
 import uuid
 from contextlib import asynccontextmanager
+from typing import Any, Dict
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +36,33 @@ log = logging.getLogger(__name__)
 
 #: Anything a proxy might legitimately use as a correlation id; deliberately narrow.
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+
+def log_email_configuration(mail: Dict[str, Any]) -> None:
+    """Announce the effective email transport once, at startup, without ever naming a secret.
+
+    Extracted from ``lifespan`` so the activation-critical line is testable: whether the running
+    process actually selected the Gmail API over HTTPS is the single fact an operator needs from
+    the log, and it must not require guessing from a masked username.
+    """
+    if mail.get("configured"):
+        if mail.get("transport") == "https":
+            # Gmail API: there is no host/port to print. Name the endpoint instead, so the line
+            # proves *which* transport is live and that it is HTTPS - the point of the switch -
+            # rather than logging "host=None port=None".
+            log.info("email configured transport=https api_base=%s security=https from=%s",
+                     mail.get("api_base"), mail.get("from_address"))
+        else:
+            log.info("email configured host=%s port=%s security=%s from=%s",
+                     mail.get("host"), mail.get("port"), mail.get("security"),
+                     mail.get("from_address"))
+    else:
+        log.warning("email disabled: %s Notifications stay in the inbox until it is set.",
+                    mail.get("reason"))
+    # A provider typo used to be perfectly silent: the transport fell back to smtp, which Render
+    # Free firewalls, so the only symptom was a failed verification email much later.
+    if mail.get("provider_warning"):
+        log.warning("email configuration: %s", mail["provider_warning"])
+
 
 DESCRIPTION = """
 Source-backed education intelligence API powering the public website, the student platform,
@@ -84,17 +112,10 @@ async def lifespan(app: FastAPI):
     else:
         log.info("cors origins configured: %s", ", ".join(settings.cors_origin_list))
 
-    # Outbound email: say once, at startup, whether mail can be delivered and why not. Secrets
-    # never appear here - the username is masked and the password is not read.
+    # Outbound email: say once, at startup, whether mail can be delivered and why not.
     from app.services import email as email_service
 
-    mail = email_service.status()
-    if mail["configured"]:
-        log.info("email configured host=%s port=%s security=%s from=%s",
-                 mail["host"], mail["port"], mail["security"], mail["from_address"])
-    else:
-        log.warning("email disabled: %s Notifications stay in the inbox until it is set.",
-                    mail["reason"])
+    log_email_configuration(email_service.status())
 
     # Assistant readiness: a schema that is behind the code (an un-migrated demo database, or a
     # production deployment where `alembic upgrade head` was skipped) must be reported once, in

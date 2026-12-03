@@ -348,7 +348,9 @@ dashboard. Every one of them has a working default except where marked.
 | `API_WARMUP_TIMEOUT_SECONDS` | Total budget for the prebuild readiness check, default `240` |
 | `SCHOLARA_REQUIRE_SITEMAP_DATA` | `1` makes an empty catalogue fail the build instead of only warning |
 | `STORAGE_BACKEND`, `STORAGE_DIR`, `S3_BUCKET`, `S3_*` | Private document storage. `local` means the container's own disk — see *Known limitations* |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_USE_TLS`, `SMTP_SSL` | Outbound email. Refuses to send credentials over a plaintext connection |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, `SMTP_USE_TLS`, `SMTP_SSL` | Outbound email over SMTP. Refuses to send credentials over a plaintext connection |
+| `EMAIL_PROVIDER` | `smtp` (default) or `gmail_api`. `gmail_api` sends over **HTTPS (443)** via the Gmail API — required on hosts that block outbound SMTP (e.g. Render Free), where `smtp.gmail.com:587` fails with *Network is unreachable*. There is no automatic gmail→smtp fallback |
+| `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN`, `GMAIL_SENDER_EMAIL` | Gmail API credentials for `EMAIL_PROVIDER=gmail_api`. The refresh token comes from a one-time owner OAuth consent limited to `https://www.googleapis.com/auth/gmail.send`. Optional: `GMAIL_TOKEN_URI` (default `https://oauth2.googleapis.com/token`), `GMAIL_API_BASE` (default `https://gmail.googleapis.com/gmail/v1`), `GMAIL_TIMEOUT_SECONDS` (15), `GMAIL_MAX_RETRIES` (2) |
 | `LLM_PROVIDER_ORDER`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `GEMINI_API_KEY` | Optional assistant prose. Without a key the assistant still answers, from verified data |
 | `WHATSAPP_*`, `META_*`, `FACEBOOK_*`, `GA4_*`, `GOOGLE_*` | Optional marketing and messaging integrations |
 | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_CONNECT_TIMEOUT`, `DB_POOL_TIMEOUT`, `DB_POOL_RECYCLE` | Connection-pool sizing for a small managed database |
