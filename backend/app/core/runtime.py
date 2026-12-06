@@ -301,9 +301,14 @@ def describe(db) -> List[Dict[str, Any]]:
         needs_reentry = False
         if row is not None:
             if row.is_secret:
-                text, readable = _decrypt_checked(row.value)
-                needs_reentry = not readable
-                stored = text or None
+                # An empty cell is not a credential the key cannot open: the admin write path
+                # deletes a cleared row, so a blank value can only come from a hand-edited row
+                # or a partial restore. Reporting it as "needs re-entry" would be a false
+                # positive on the one screen an operator trusts during a rotation.
+                if (row.value or "").strip():
+                    text, readable = _decrypt_checked(row.value)
+                    needs_reentry = not readable
+                    stored = text or None
             else:
                 stored = row.value
             if stored == "":

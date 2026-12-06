@@ -221,3 +221,27 @@ def test_a_rotation_invalidates_a_previously_valid_signing_key():
     new_key = secrets.token_hex(32)
     with pytest.raises(jwt.InvalidSignatureError):
         jwt.decode(old_token, new_key, algorithms=[algorithm])
+
+
+def test_an_empty_secret_cell_is_not_reported_as_needing_reentry(db):
+    """A blank cell is not a credential the key cannot open.
+
+    The admin write path deletes a cleared row, so an empty value can only arrive from a
+    hand-edited row or a partial restore. Reporting it as "re-entry required" would be a false
+    positive on the one screen an operator trusts during a rotation.
+    """
+    from app.core import runtime
+    from app.models.content import RuntimeSetting
+
+    key = "xai_api_key"
+    try:
+        db.query(RuntimeSetting).filter(RuntimeSetting.key == key).delete()
+        db.add(RuntimeSetting(key=key, value="", is_secret=True, group="llm",
+                              updated_by="test@scholara.local"))
+        db.commit()
+        runtime.invalidate()
+        item = _describe_item(db, key)
+        assert item["needs_reentry"] is False
+        assert item["has_value"] is False
+    finally:
+        _drop(db, key)
