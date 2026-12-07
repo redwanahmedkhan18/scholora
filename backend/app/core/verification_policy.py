@@ -226,21 +226,57 @@ def conflict_entity_types(entity_type: str) -> tuple[str, ...]:
     return RELATED_CONFLICT_TYPES.get((entity_type or "").lower(), ((entity_type or "").lower(),))
 
 
+#: Where the per-transaction conflict register lives. Kept in ``Session.info`` so it is scoped
+#: to one transaction by construction rather than by a timeout - a stale register could either
+#: withhold a fact that was just resolved or publish one that was just disputed.
+_CONFLICT_CACHE_KEY = "scholara.verification_policy.conflicts"
+_CONFLICT_LISTENERS_KEY = "scholara.verification_policy.conflicts.listeners"
+
+
+def _forget_conflicts(session: Any) -> None:
+    """Drop the cached register when the transaction it was read in ends."""
+    try:
+        session.info.pop(_CONFLICT_CACHE_KEY, None)
+    except Exception:      # pragma: no cover - a non-Session double with no info dict
+        pass
+
+
 def conflicts_in(db: Any) -> set[tuple[str, int]]:
     """Every (entity_type, entity_id) with an unresolved verification conflict.
 
-    One query per retrieval or page request, not one per record. An unresolved conflict is a
-    ``data_verifications`` row still in ``CONFLICTING``: the official value and a disagreeing
-    source both exist and a human has not settled it yet.
+    **One query per transaction, not one per record.** ``provenance()`` is called for every
+    record in a list response, and each call used to re-read the whole conflict register: a
+    12-programme page issued 156 queries and took 31 s in production. The register is constant
+    within a transaction, so it is read once and cached on the session, and the cache is dropped
+    on commit or rollback - the only operations that can change it. That is correctness by
+    transaction semantics, not by a TTL that would eventually show a stale verdict.
+
+    An unresolved conflict is a ``data_verifications`` row still in ``CONFLICTING``: the official
+    value and a disagreeing source both exist and a human has not settled it yet.
 
     A conflict recorded against a requirement or intake is also reported against its parent
     programme, because the flattened programme record quotes those values. Otherwise a
     requirement conflict could hide behind a programme that still says VERIFIED.
     """
-    from sqlalchemy import func, select
+    from sqlalchemy import event, func, select
 
     from app.models.crm import DataVerification
     from app.models.education import ProgramIntake, ProgramRequirement
+
+    info = getattr(db, "info", None)
+    if info is not None:
+        cached = info.get(_CONFLICT_CACHE_KEY)
+        if cached is not None:
+            return cached
+        if _CONFLICT_LISTENERS_KEY not in info:
+            # Instance-level listeners, registered once per session object: any commit or
+            # rollback ends the transaction the cached register was read in.
+            info[_CONFLICT_LISTENERS_KEY] = True
+            try:
+                event.listen(db, "after_commit", _forget_conflicts)
+                event.listen(db, "after_rollback", _forget_conflicts)
+            except Exception:      # pragma: no cover - defensively tolerate a foreign Session double
+                info.pop(_CONFLICT_LISTENERS_KEY, None)
 
     rows = db.execute(
         select(DataVerification.entity_type, DataVerification.entity_id)
@@ -255,6 +291,9 @@ def conflicts_in(db: Any) -> set[tuple[str, int]]:
                 select(model.program_id).where(model.id.in_(child_ids))
             ).scalars()
             out |= {("program", int(pid)) for pid in parent_ids if pid is not None}
+
+    if info is not None:
+        info[_CONFLICT_CACHE_KEY] = out
     return out
 
 
