@@ -369,9 +369,13 @@ def test_a_country_missing_from_the_known_list_is_still_flagged_on_a_sectioned_p
     """A list of countries is never complete. Measured on Coventry's table, "Afghanistan",
     "Albania" and "Algeria" were absent from the known list, so their passages looked unscoped -
     the dangerous direction. On a sectioned page an unknown label is reported as SECTION:<label>."""
-    page = "".join(_country_page(c).split("<main>")[1].split("</main>")[0]
-                   for c in ("Afghanistan", "Albania", "Algeria", "Andorra", "Angola",
-                             "Argentina", "Armenia", "Aruba", "Australia"))
+    # A real per-country table has dozens of sections (Coventry's has 117); the sectioned-page
+    # threshold is set above ordinary pages, which carry at most 15 short headings.
+    names = ("Afghanistan", "Albania", "Algeria", "Andorra", "Angola", "Argentina", "Armenia",
+             "Aruba", "Australia", "Austria", "Azerbaijan", "Bahrain", "Bangladesh", "Barbados",
+             "Belarus", "Belgium", "Belize", "Benin", "Bhutan", "Bolivia", "Botswana", "Brazil",
+             "Brunei", "Bulgaria", "Burundi", "Cambodia", "Cameroon", "Canada", "Chad", "Chile")
+    page = "".join(_country_page(c).split("<main>")[1].split("</main>")[0] for c in names)
     html = f"<html><body><main><h1>Entry requirements</h1>{page}</main></body></html>"
     result = ex.extract_excerpt(html, "6.0")
     assert result.found

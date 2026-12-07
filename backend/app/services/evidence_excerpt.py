@@ -111,8 +111,12 @@ GENERIC_HEADINGS = frozenset({
     "undergraduate entry requirements", "postgraduate entry requirements", "read more",
 })
 
-#: One passage per sibling section means the page is a per-country table: 100+ short headings.
-_SECTIONED_PAGE_THRESHOLD = 8
+#: A page is treated as a per-group table when it carries this many short scope labels. Measured on
+#: the pages this pipeline reads: ordinary admissions pages carry 3-15 labels ("Admission
+#: Requirements", "Language Requirement", ...), while Coventry's country table carries 117. A low
+#: threshold turned an ordinary university page into a "sectioned" one and hid its real requirement
+#: from the comparison, so the boundary sits well above every ordinary page observed.
+_SECTIONED_PAGE_THRESHOLD = 25
 
 
 @dataclass
