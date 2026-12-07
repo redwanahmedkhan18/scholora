@@ -25,6 +25,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
+import ssl
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlsplit
@@ -191,6 +192,34 @@ def validate_url(url: str, *, resolver: Optional[Resolver] = None) -> SafeTarget
     return SafeTarget(raw, scheme, host, port, ip, path_query, host_header)
 
 
+def _root_cause(exc: BaseException, limit: int = 8) -> BaseException:
+    """The innermost exception behind a client error, without walking in circles."""
+    cause: BaseException = exc
+    for _ in range(limit):
+        nxt = cause.__cause__ or cause.__context__
+        if nxt is None or nxt is cause:
+            break
+        cause = nxt
+    return cause
+
+
+def _connect_failure_code(exc: BaseException) -> str:
+    """Name the *kind* of connect failure, so the next occurrence is diagnosable.
+
+    httpx raises ``ConnectError`` for a refused port, a TLS rejection and a reset connection
+    alike. Anything not positively identified stays ``NETWORK_ERROR``: an unknown cause must not
+    be promoted to a specific diagnosis it cannot support.
+    """
+    root = _root_cause(exc)
+    if isinstance(root, ssl.SSLError):            # includes SSLCertVerificationError
+        return "TLS_ERROR"
+    if isinstance(root, ConnectionRefusedError):
+        return "CONNECTION_REFUSED"
+    if isinstance(root, socket.gaierror):
+        return "DNS_ERROR"
+    return "NETWORK_ERROR"
+
+
 def _client(*, transport: Optional[httpx.BaseTransport] = None,
             timeout: float = DEFAULT_TIMEOUT,
             connect_timeout: float = DEFAULT_CONNECT_TIMEOUT) -> httpx.Client:
@@ -239,6 +268,12 @@ def fetch(
                 response = client.send(request, stream=True)
             except httpx.TimeoutException as exc:
                 raise UrlSafetyError("TIMEOUT", type(exc).__name__) from exc
+            except httpx.ConnectError as exc:
+                # A connect failure is not one thing. A rejected certificate, a refused port and a
+                # reset connection need different fixes, and reporting all three as "network
+                # error" made a TLS problem indistinguishable from a firewall - which is the
+                # difference between "fix our client" and "the host blocks us".
+                raise UrlSafetyError(_connect_failure_code(exc), type(exc).__name__) from exc
             except httpx.HTTPError as exc:
                 raise UrlSafetyError("NETWORK_ERROR", type(exc).__name__) from exc
 
