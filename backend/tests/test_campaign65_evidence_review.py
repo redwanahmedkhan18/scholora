@@ -357,3 +357,52 @@ def test_no_targeted_pass_is_spent_on_a_category_already_found(db):
     assert len(calls) > 1, "missing categories should still be searched for"
     # Each focused category is asked for at most once.
     assert len(calls) == len(set(calls))
+
+
+# ------------------------------------------------- plan: claims belong to their own institution
+def test_a_programme_claim_is_attributed_to_the_institution_that_owns_it(db):
+    """Found against the prepared queue: 123 claims appeared spread over 23 institutions (three of
+    which did not exist) because the plan matched ``entity_id`` to ``university.id`` without
+    looking at ``entity_type``. A reviewer opening 'Glasgow: 3 pending' found nothing there.
+
+    The test builds the collision on purpose: a programme whose own id is also some institution's id,
+    so attributing by bare ``entity_id`` sends the claim to the wrong institution.
+    """
+    program = (db.query(Program)
+               .filter(Program.id != Program.university_id).first())
+    assert program is not None, "fixture needs a programme whose id differs from its university id"
+    owner = program.university_id
+    collision = program.id            # this id is also a university id, in the seeded catalogue
+
+    def pending() -> dict:
+        return {row["university_id"]: row["claims_pending"] for row in er.plan(db)["universities"]}
+
+    before = pending()
+    inserted = DataVerification(
+        entity_type="program", entity_id=program.id, field_name="tuition_annual",
+        field_value="12345", source_url=f"{er.official_start(db.get(University, owner))}/plan-test",
+        source_type="TIER_1_OFFICIAL_UNIVERSITY", retrieved_at=_utcnow(), status="NEEDS_REVIEW")
+    db.add(inserted)
+    db.commit()
+    try:
+        after = pending()
+        assert after[owner] == before.get(owner, 0) + 1, \
+            "the claim must be counted for the institution that owns the programme"
+        if collision != owner:
+            assert after.get(collision, 0) == before.get(collision, 0), \
+                "no institution may be credited with a claim that is not its own"
+    finally:
+        db.delete(inserted)
+        db.commit()
+
+    body = er.plan(db)
+    pending_total = sum(r["claims_pending"] for r in body["universities"])
+    pending_truth = sum(1 for c in db.query(DataVerification).all()
+                        if (c.status or "").upper() != "VERIFIED")
+    assert pending_total + body["claims_unattributed"] == pending_truth, \
+        "every pending claim must be either attributed or explicitly counted as unattributed"
+
+
+def _utcnow():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).replace(tzinfo=None)
