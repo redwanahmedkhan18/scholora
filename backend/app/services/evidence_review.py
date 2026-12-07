@@ -304,13 +304,13 @@ def prepare(db: Session, university: University, *, persist: bool = False,
     if focused and discovered:
         found = {classify(str(getattr(p, "url", "") or ""), str(getattr(p, "title", "") or ""))
                  for p in discovered if str(getattr(p, "status", "")) == "OK"}
-        for category in FOCUS_ORDER:
-            if category in found:
+        for wanted in FOCUS_ORDER:
+            if wanted in found:
                 continue
-            extra = walk((category,), FOCUS_BUDGET)
+            extra = walk((wanted,), FOCUS_BUDGET)
             for page in extra:
                 url = str(getattr(page, "url", "") or "")
-                if (classify(url, str(getattr(page, "title", "") or "")) == category
+                if (classify(url, str(getattr(page, "title", "") or "")) == wanted
                         and str(getattr(page, "status", "")) == "OK"):
                     discovered.append(page)
 
@@ -434,7 +434,7 @@ def plan(db: Session, *, limit: int = 200) -> Dict[str, Any]:
     for uni in universities[:limit]:
         captured = [url for url, snap in snapshots.items()
                     if snap.entity_id == uni.id and snap.entity_type == "university"]
-        categories = sorted({classify(url) for url in captured} - {None})
+        categories = sorted({c for c in (classify(url) for url in captured) if c})
         out.append({
             "university_id": uni.id, "university": uni.name, "slug": uni.slug,
             "official_start": official_start(uni),

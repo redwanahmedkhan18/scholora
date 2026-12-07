@@ -821,7 +821,7 @@ class EvidencePrepareIn(BaseModel):
 
 
 @router.post("/verification/prepare/{university_id}")
-def verification_prepare(university_id: int, body: EvidencePrepareIn = None,
+def verification_prepare(university_id: int, body: Optional[EvidencePrepareIn] = None,
                          db: Session = Depends(get_db),
                          user: User = Depends(require_reviewer)):
     """Discover this institution's official pages and propose claims from them.
