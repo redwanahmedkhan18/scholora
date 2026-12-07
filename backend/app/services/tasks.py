@@ -368,6 +368,12 @@ def build_celery_app(broker_url: str, result_backend: str = "") -> Any:
 
 celery_app = None
 if settings.celery_broker_url:  # pragma: no cover - needs a broker
+    # The worker decrypts integration credentials (Fernet, keyed from SECRET_KEY) and signs
+    # document URLs, so it is a security-sensitive process exactly like the web tier. It must
+    # refuse a deployment that only looks like production, or a weak key would be accepted by a
+    # worker that never ran the web app's lifespan check. Fail closed here too, before the
+    # broker is contacted. `validate_deployment` is cheap and raises only on real faults.
+    settings.validate_deployment()
     try:
         celery_app = build_celery_app(settings.celery_broker_url, settings.celery_result_backend)
     except Exception as exc:  # broker library missing
