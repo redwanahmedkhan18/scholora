@@ -1,7 +1,7 @@
 """Application configuration (12-factor, env-driven)."""
 import ipaddress
 from functools import lru_cache
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -22,6 +22,45 @@ INSECURE_SECRETS = frozenset({
     "secret",
     "password",
 })
+
+#: Substrings that identify a *template* or *demonstration* secret by its posture rather than by
+#: its exact value. The repository shipped several spellings of the same placeholder over its
+#: history (``change-me``, ``please-use-openssl-rand-hex``, ``not-for-production``); an exact-match
+#: deny-list can only ever catch the spellings someone remembered to list, which is exactly how a
+#: published placeholder reached production while a length check alone was satisfied. Matching the
+#: *shape* closes every spelling at once and cannot reject a genuine random secret, because none of
+#: these markers occur by accident in 32+ random characters.
+PLACEHOLDER_SECRET_MARKERS = (
+    "change-me", "change_me", "changeme",
+    "replace-me", "replace_me", "replaceme",
+    "please-use", "openssl-rand-hex",
+    "your-secret", "your_secret", "yoursecret",
+    "not-for-production", "not_for_production", "notforproduction",
+    "placeholder", "insecure", "example-secret", "sample-secret",
+)
+
+
+def secret_problem(value: str) -> Optional[str]:
+    """Why ``value`` cannot be a production signing secret, or ``None`` when it can.
+
+    Returns a *reason*, never the value, so an exception message or a log line can name the
+    problem without disclosing the secret. A value must be non-empty, at least 32 characters,
+    not a published development value, and not shaped like a template/placeholder. The checkout
+    is intentionally posture-based: a signed-off deployment secrets value can be rotated without
+    a code change, so the only stable contract is what a real secret looks like.
+    """
+    text = (value or "").strip()
+    if not text:
+        return "is empty"
+    if len(text) < 32:
+        return "is shorter than 32 characters"
+    low = text.lower()
+    if low in INSECURE_SECRETS:
+        return "is a published development value"
+    for marker in PLACEHOLDER_SECRET_MARKERS:
+        if marker in low:
+            return "looks like a placeholder, not a generated secret"
+    return None
 
 
 #: The transports ``EMAIL_PROVIDER`` may select. Exactly these two, lower-case, nothing else:
@@ -397,11 +436,26 @@ class Settings(BaseSettings):
             )
         for name, value in (("SECRET_KEY", (self.secret_key or "").strip()),
                             ("ASSISTANT_SESSION_SECRET", session_secret)):
-            if value.lower() in INSECURE_SECRETS or len(value) < 32:
+            # Posture-based, not exact-match: the published placeholder family (including the
+            # value this repository actually shipped in backend/.env.example) must be refused
+            # however it is spelled. The reason never carries the value.
+            problem = secret_problem(value)
+            if problem is not None:
                 raise RuntimeError(
-                    f"{name} is a published/short development value. Generate at least "
-                    "32 random characters before running in production."
+                    f"{name} {problem}. Generate at least 32 random characters before "
+                    "running in production, e.g. `python -c ''import secrets;"
+                    "print(secrets.token_hex(32))''`."
                 )
+
+        # JWT verification is pinned to HS256. A configured algorithm other than HS256 is a
+        # silent deviation from that contract (and an alg=none / RS256 confusion surface), so it
+        # is refused at startup rather than negotiated at request time.
+        algo = (self.algorithm or "").strip().upper()
+        if algo and algo != "HS256":
+            raise RuntimeError(
+                "ALGORITHM must be HS256. JWT verification is pinned to HS256; any other value "
+                "is refused rather than negotiated."
+            )
 
         # The internal token exempts a request from *every* rate limit, including the strict
         # login rule. Its default value is in the repository, so leaving it unset in production
