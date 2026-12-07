@@ -172,14 +172,26 @@ def encrypt(value: str) -> str:
     return _fernet().encrypt(value.encode("utf-8")).decode("ascii")
 
 
-def decrypt(token: str) -> str:
+def _decrypt_checked(token: str) -> tuple[str, bool]:
+    """``(text, readable)`` for a stored ciphertext.
+
+    ``readable`` is False only when a value *was* stored and the current key cannot open it -
+    the exact circumstance a key rotation creates. The caller decides what that means; the read
+    path below still degrades to "not configured" so nothing downstream can raise.
+    """
     try:
-        return _fernet().decrypt(token.encode("ascii")).decode("utf-8")
+        return _fernet().decrypt(token.encode("ascii")).decode("utf-8"), True
     except Exception:
+        return "", False
+
+
+def decrypt(token: str) -> str:
+    text, readable = _decrypt_checked(token)
+    if not readable:
         # Wrong SECRET_KEY, or a value written before encryption existed. Never raise on a
         # read path - an unreadable credential must degrade to "not configured".
         log.warning("runtime: could not decrypt a stored secret; treating it as unset")
-        return ""
+    return text
 
 
 # --------------------------------------------------------------------------- coercion
@@ -281,8 +293,24 @@ def describe(db) -> List[Dict[str, Any]]:
         row = rows.get(spec.key)
         env_value = getattr(base, spec.key, None)
         stored = None
+        #: True when a row exists but the current SECRET_KEY cannot open it. After a key
+        #: rotation every encrypted row is in this state until the owner re-enters the value,
+        #: and reporting it as "unset" would be a lie that reads like "never configured": the
+        #: operator would have no way to tell a credential they must re-enter from one they
+        #: never set. The value itself is still never sent - only the fact that one is waiting.
+        needs_reentry = False
         if row is not None:
-            stored = decrypt(row.value) if row.is_secret else row.value
+            if row.is_secret:
+                # An empty cell is not a credential the key cannot open: the admin write path
+                # deletes a cleared row, so a blank value can only come from a hand-edited row
+                # or a partial restore. Reporting it as "needs re-entry" would be a false
+                # positive on the one screen an operator trusts during a rotation.
+                if (row.value or "").strip():
+                    text, readable = _decrypt_checked(row.value)
+                    needs_reentry = not readable
+                    stored = text or None
+            else:
+                stored = row.value
             if stored == "":
                 stored = None
 
@@ -293,8 +321,12 @@ def describe(db) -> List[Dict[str, Any]]:
             "label": spec.label, "kind": spec.kind, "secret": spec.secret, "help": spec.help,
             "choices": spec.choices, "minimum": spec.minimum, "maximum": spec.maximum,
             "requires_reindex": spec.requires_reindex,
-            "origin": "database" if stored is not None else ("environment" if has_value else "unset"),
+            "origin": ("database" if stored is not None
+                       else "environment" if has_value
+                       else "undecryptable" if needs_reentry
+                       else "unset"),
             "has_value": bool(has_value),
+            "needs_reentry": needs_reentry,
             "updated_at": row.updated_at.isoformat() if row is not None and row.updated_at else None,
             "updated_by": row.updated_by if row is not None else None,
         }
