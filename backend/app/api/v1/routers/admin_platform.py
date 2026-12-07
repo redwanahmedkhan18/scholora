@@ -266,21 +266,33 @@ def embeddings_status(db: Session = Depends(get_db), user: User = Depends(requir
 def embeddings_reindex(background: bool = Query(default=True),
                        db: Session = Depends(get_db),
                        user: User = Depends(require_role("ADMIN"))):
-    """Rebuild the corpus. Queued to Celery when a broker is reachable, inline otherwise."""
+    """Rebuild the corpus. Queued to Celery only when a worker exists to consume the queue.
+
+    ``background`` used to mean "enqueue". A broker accepts a message whether or not any worker
+    is listening, so on a single-service deployment (the only shape the Free hosting plan allows)
+    this answered ``queued: true`` and then nothing ever happened: the admin was told the corpus
+    was rebuilding and it was not. Now the decision is made from whether a *separate* worker is
+    part of this deployment, and when there is none the work is done here.
+    """
+    from app.services import tasks as task_service
+
     _audit(db, user, "REINDEX_EMBEDDINGS", background=background)
     db.commit()
-    if background:
+    celery = task_service.celery_app
+    if background and celery is not None and task_service.separate_worker_expected():
         try:
-            from app.services.tasks import celery_app
-            if celery_app is None:
-                raise RuntimeError("Celery broker is not configured")
-            async_result = celery_app.send_task("scholara.reindex_knowledge")
+            async_result = celery.send_task("scholara.reindex_knowledge")
             return {"queued": True, "task_id": str(async_result.id),
                     "detail": "Reindex queued. Progress appears in Operations > Jobs."}
         except Exception as exc:                                      # noqa: BLE001
-            return {"queued": False, "detail": f"Broker unavailable ({exc}); run it inline instead."}
+            return {"queued": False,
+                    "detail": f"Broker unavailable ({type(exc).__name__}); nothing was queued. "
+                              "Retry with background=false to run it here."}
+    # Inline was requested, or this deployment has no separate worker to consume a queue.
     result = retrieval.rebuild_index(db)
-    return {"queued": False, "result": result, "drift": retrieval.embedding_drift(db)}
+    return {"queued": False, "result": result, "drift": retrieval.embedding_drift(db),
+            "detail": ("No separate Celery worker is part of this deployment, so the rebuild ran "
+                       "in this request." if background else None)}
 
 
 # ===========================================================================  retrieval tuning
