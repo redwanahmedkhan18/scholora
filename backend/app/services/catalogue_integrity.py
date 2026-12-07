@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from sqlalchemy import func, select
@@ -61,6 +61,9 @@ CATEGORIES: Dict[str, Dict[str, str]] = {
                              "detail": "two sources disagree and the conflict is unresolved"},
     "pending_material_change": {"severity": "INFO",
                                 "detail": "a recorded change is waiting for a reviewer"},
+    "duplicate_claim": {"severity": "HIGH",
+                        "detail": ("one field has two live claims, so disputing one leaves the "
+                                   "other presenting the same value")},
 }
 
 _HTTP = ("http", "https")
@@ -234,6 +237,28 @@ def audit(db: Session, *, sample: int = 5, now: Optional[datetime] = None) -> Di
             findings.append(_finding("pending_material_change", c.entity_type, c.entity_id,
                                      f"{c.field_name} is awaiting review",
                                      field_name=c.field_name, change_id=c.id))
+
+    # Campaign 71 (C71-1). The entity state is derived from the *newest* row per field, which is
+    # what lets a correction supersede the figure it replaced. The same rule has a sharp edge: when
+    # one field carries two live claims and only one of them is disputed, the older claim keeps the
+    # value on display, so a reviewer can believe they have withheld a figure that is still being
+    # served. Two live claims for one field is a register defect regardless of which is current, and
+    # only a data manager can decide how to reconcile it - so it is reported, never auto-fixed.
+    live: Dict[Tuple[str, int, str], List[str]] = {}
+    for row in registers:
+        status = (row.status or "").upper()
+        if status in ("WITHDRAWN", "OUTDATED"):
+            continue
+        claim_key_in = ((row.entity_type or "").strip(), int(row.entity_id or 0),
+                        (row.field_name or "").strip().lower())
+        live.setdefault(claim_key_in, []).append(f"{row.id}:{row.field_value}@{status}")
+    for claim_key, rows in sorted(live.items()):
+        if len(rows) > 1:
+            claim_type, claim_entity, claim_field = claim_key
+            findings.append(_finding(
+                "duplicate_claim", claim_type, claim_entity,
+                f"{claim_field} has {len(rows)} live claims ({', '.join(rows)})",
+                field_name=claim_field, claims=rows))
 
     counts: Dict[str, int] = {category: 0 for category in CATEGORIES}
     for f in findings:
