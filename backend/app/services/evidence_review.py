@@ -457,9 +457,16 @@ def plan(db: Session, *, limit: int = 200) -> Dict[str, Any]:
             "missing_categories": [c for c in PAGE_CATEGORIES if c not in categories],
             "bangladesh_eligibility": "UNKNOWN — requires an explicit institutional statement",
         })
+    # Totals are stated over the rows actually returned, so a caller that adds up the page always
+    # gets the number it was given. Truncation is made explicit instead of silently changing the
+    # meaning of a total between a one-page call and a full one.
     return {"universities": out, "count": len(out),
-            "claims_pending_total": sum(pending.values()),
-            # Claims with no institution (a country or provider figure): counted, never hidden.
+            "institutions_total": len(universities),
+            "truncated": len(out) < len(universities),
+            "claims_pending_total": sum(r["claims_pending"] for r in out),
+            "claims_verified_total": sum(r["claims_verified"] for r in out),
+            # Register-wide, not page-wide: a claim belonging to no institution has no row to
+            # appear in, so counting it per page would make it vanish. Never hidden.
             "claims_unattributed": unattributed,
             "categories": list(PAGE_CATEGORIES), "never_auto": list(NEVER_AUTO)}
 
