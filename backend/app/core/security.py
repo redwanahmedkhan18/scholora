@@ -1,10 +1,15 @@
 """Password hashing + JWT issuing/validation."""
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import jwt
-from jwt.types import Options
 from passlib.context import CryptContext
+
+if TYPE_CHECKING:  # type-only: ``jwt.types.Options`` ships from PyJWT 2.11, but requirements allow
+    # PyJWT>=2.9, and this name is used only as an annotation. Importing it at runtime made the whole
+    # module fail to import on 2.9-2.10 (a boot failure) for no behavioural gain. Under TYPE_CHECKING
+    # the checker still sees the real TypedDict while the runtime has no such dependency.
+    from jwt.types import Options
 
 from app.core.config import settings
 
@@ -21,7 +26,11 @@ ALGORITHM = "HS256"
 #: verifier itself refuses a token that has no expiry, rather than only the issuance path setting
 #: one. ``require`` makes a missing claim a hard error, and PyJWT type-checks it (a string, null or
 #: non-numeric ``exp`` is a decode error, not a pass).
-_JWT_OPTIONS: Options = {"require": ["exp"], "verify_signature": True, "verify_exp": True}
+_JWT_OPTIONS: "Options" = {
+    "require": ["exp"],
+    "verify_signature": True,
+    "verify_exp": True,
+}
 
 
 def hash_password(raw: str) -> str:

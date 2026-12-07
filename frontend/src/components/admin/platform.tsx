@@ -190,11 +190,20 @@ export function PlatformConfig() {
                     <label key={item.key} className="block">
                       <span className="flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-700">
                         <span>{item.label}</span>
-                        <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
-                          item.origin === "database" ? "bg-brand-50 text-brand-800"
-                            : item.origin === "environment" ? "bg-slate-100 text-slate-600"
-                              : "bg-amber-50 text-amber-800"}`}>
-                          {item.origin}
+                        <span
+                          title={item.needs_reentry
+                            ? "A value is stored but this server's key can no longer decrypt it "
+                              + "(it was encrypted with a previous SECRET_KEY). Enter the value again to restore it."
+                            : item.origin === "database"
+                              ? "Set from the database; overrides the environment variable."
+                              : item.origin === "environment"
+                                ? "Read from the server environment."
+                                : "Not configured."}
+                          className={`rounded px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                            item.origin === "database" ? "bg-brand-50 text-brand-800"
+                              : item.origin === "environment" ? "bg-slate-100 text-slate-600"
+                                : "bg-amber-50 text-amber-800"}`}>
+                          {item.needs_reentry ? "re-entry required" : item.origin}
                         </span>
                       </span>
 

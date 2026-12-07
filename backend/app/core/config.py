@@ -67,7 +67,6 @@ def secret_problem(value: str) -> Optional[str]:
 #: the dispatcher must never guess a provider from which credentials happen to be present.
 VALID_EMAIL_PROVIDERS = frozenset({"smtp", "gmail_api"})
 
-
 def normalize_origin(raw: str) -> str:
     """Turn a CORS entry into ``scheme://host[:port]`` form, or "" when it is unusable.
 

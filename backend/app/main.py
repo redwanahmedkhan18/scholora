@@ -16,7 +16,7 @@ from sqlalchemy.exc import TimeoutError as SATimeoutError
 # (the module/instance name collision broke both mypy's view and reader intuition).
 import app.models as _models  # noqa: F401
 from app.api.v1.routers import actions, admin, admin_extra, admin_platform, integrations, public, student
-from app.core import connectivity
+from app.core import connectivity, revision
 from app.core.config import settings
 from app.core.connectivity import log_database_error, redis_summary, summarize_database_url
 from app.core.database import engine
@@ -205,8 +205,16 @@ async def security_headers(request: Request, call_next):
 @app.get("/api/health", tags=["system"])
 @app.get("/api/health/live", tags=["system"])
 def health():
-    """Liveness only: the process is running. Never touches the database or Redis."""
-    return {"status": "ok", "app": settings.app_name, "environment": settings.environment}
+    """Liveness only: the process is running. Never touches the database or Redis.
+
+    ``revision`` is the commit this process was built from (see ``app.core.revision``). It is
+    here rather than behind authentication on purpose: verifying a release requires asking the
+    *deployed* instance which build it is, from a client that has no credentials - and a commit
+    id in a public repository is not a secret. It is the only fact that separates "the platform
+    said it deployed" from "the code that is serving requests is the code that was merged".
+    """
+    return {"status": "ok", "app": settings.app_name, "environment": settings.environment,
+            **revision.describe()}
 
 
 @app.get("/api/health/ready", tags=["system"])
