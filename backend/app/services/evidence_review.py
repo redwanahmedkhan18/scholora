@@ -423,12 +423,23 @@ def plan(db: Session, *, limit: int = 200) -> Dict[str, Any]:
     checks = {c.url: c for c in db.execute(select(SourceCheck)).scalars()}
     claim_rows = db.execute(select(DataVerification)).scalars().all()
 
-    pending: Dict[Tuple[str, int], int] = {}
-    decided: Dict[Tuple[str, int], int] = {}
+    pending: Dict[int, int] = {}
+    decided: Dict[int, int] = {}
+    unattributed = 0
+    owners = _entity_owners(db)
     for row in claim_rows:
-        key = (row.entity_type, int(row.entity_id or 0))
+        # A programme claim belongs to the institution that owns the programme, not to whichever
+        # institution happens to share the row's numeric id. Matching on ``entity_id`` alone made
+        # 123 claims appear spread over 23 institutions (three of which did not exist) instead of
+        # the true nine, so a reviewer opening "Glasgow: 3 pending" found nothing there.
+        owner_id = owners.get((row.entity_type, int(row.entity_id or 0)))
+        if owner_id is None:
+            # A country or provider figure belongs to no institution. It is counted here so that
+            # it is neither hidden nor attributed to an arbitrary university.
+            unattributed += 1
+            continue
         bucket = decided if (row.status or "").upper() == "VERIFIED" else pending
-        bucket[key] = bucket.get(key, 0) + 1
+        bucket[owner_id] = bucket.get(owner_id, 0) + 1
 
     out = []
     for uni in universities[:limit]:
@@ -441,10 +452,34 @@ def plan(db: Session, *, limit: int = 200) -> Dict[str, Any]:
             "captured_sources": len(captured), "categories_with_evidence": categories,
             "checks": {url: (checks[url].state if url in checks else "UNCHECKED")
                        for url in captured},
-            "claims_pending": sum(n for (t, i), n in pending.items() if i == uni.id),
-            "claims_verified": sum(n for (t, i), n in decided.items() if i == uni.id),
+            "claims_pending": pending.get(uni.id, 0),
+            "claims_verified": decided.get(uni.id, 0),
             "missing_categories": [c for c in PAGE_CATEGORIES if c not in categories],
             "bangladesh_eligibility": "UNKNOWN — requires an explicit institutional statement",
         })
+    # Totals are stated over the rows actually returned, so a caller that adds up the page always
+    # gets the number it was given. Truncation is made explicit instead of silently changing the
+    # meaning of a total between a one-page call and a full one.
     return {"universities": out, "count": len(out),
+            "institutions_total": len(universities),
+            "truncated": len(out) < len(universities),
+            "claims_pending_total": sum(r["claims_pending"] for r in out),
+            "claims_verified_total": sum(r["claims_verified"] for r in out),
+            # Register-wide, not page-wide: a claim belonging to no institution has no row to
+            # appear in, so counting it per page would make it vanish. Never hidden.
+            "claims_unattributed": unattributed,
             "categories": list(PAGE_CATEGORIES), "never_auto": list(NEVER_AUTO)}
+
+
+def _entity_owners(db: Session) -> Dict[Tuple[str, int], int]:
+    """Which institution a claim belongs to, resolved through the entity's own relationships."""
+    owners: Dict[Tuple[str, int], int] = {
+        ("university", uid): uid for (uid,) in db.execute(select(University.id)).all()
+    }
+    for pid, uid in db.execute(select(Program.id, Program.university_id)).all():
+        owners[("program", pid)] = uid
+    for rid, uid in db.execute(
+            select(ProgramRequirement.id, Program.university_id)
+            .join(Program, ProgramRequirement.program_id == Program.id)).all():
+        owners[("program_requirement", rid)] = uid
+    return owners

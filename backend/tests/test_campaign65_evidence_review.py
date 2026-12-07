@@ -27,6 +27,8 @@ The tests below pin the invariants that keep this honest:
 """
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 from app.models.crm import DataVerification, SourceCheck
 from app.models.cycle import SourceSnapshot
@@ -357,3 +359,252 @@ def test_no_targeted_pass_is_spent_on_a_category_already_found(db):
     assert len(calls) > 1, "missing categories should still be searched for"
     # Each focused category is asked for at most once.
     assert len(calls) == len(set(calls))
+
+
+# ------------------------------------------------- plan: claims belong to their own institution
+def test_a_programme_claim_is_attributed_to_the_institution_that_owns_it(db):
+    """Found against the prepared queue: 123 claims appeared spread over 23 institutions (three of
+    which did not exist) because the plan matched ``entity_id`` to ``university.id`` without
+    looking at ``entity_type``. A reviewer opening 'Glasgow: 3 pending' found nothing there.
+
+    The test builds the collision on purpose: a programme whose own id is also some institution's id,
+    so attributing by bare ``entity_id`` sends the claim to the wrong institution.
+    """
+    program = (db.query(Program)
+               .filter(Program.id != Program.university_id).first())
+    assert program is not None, "fixture needs a programme whose id differs from its university id"
+    owner = program.university_id
+    collision = program.id            # this id is also a university id, in the seeded catalogue
+
+    def pending() -> dict:
+        return {row["university_id"]: row["claims_pending"] for row in er.plan(db)["universities"]}
+
+    before = pending()
+    inserted = DataVerification(
+        entity_type="program", entity_id=program.id, field_name="tuition_annual",
+        field_value="12345", source_url=f"{er.official_start(db.get(University, owner))}/plan-test",
+        source_type="TIER_1_OFFICIAL_UNIVERSITY", retrieved_at=_utcnow(), status="NEEDS_REVIEW")
+    db.add(inserted)
+    db.commit()
+    try:
+        after = pending()
+        assert after[owner] == before.get(owner, 0) + 1, \
+            "the claim must be counted for the institution that owns the programme"
+        if collision != owner:
+            assert after.get(collision, 0) == before.get(collision, 0), \
+                "no institution may be credited with a claim that is not its own"
+    finally:
+        db.delete(inserted)
+        db.commit()
+
+    body = er.plan(db)
+    pending_total = sum(r["claims_pending"] for r in body["universities"])
+    pending_truth = sum(1 for c in db.query(DataVerification).all()
+                        if (c.status or "").upper() != "VERIFIED")
+    assert pending_total + body["claims_unattributed"] == pending_truth, \
+        "every pending claim must be either attributed or explicitly counted as unattributed"
+
+
+def _utcnow():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+# ------------------------------------------------------------------ attribution: id collisions
+
+
+@contextlib.contextmanager
+def _temporary_claim(db, *, entity_type: str, entity_id: int, field_name: str = "ielts_overall",
+                     value: str = "6.0", source_suffix: str = "plan-attribution",
+                     status: str = "NEEDS_REVIEW"):
+    """Insert one claim for the duration of a block, then remove it.
+
+    The session is shared across this module, so a test that leaves a row behind silently changes
+    what the next test sees.
+    """
+    row = DataVerification(
+        entity_type=entity_type, entity_id=entity_id, field_name=field_name, field_value=value,
+        source_url=f"https://evidence.example.edu/{source_suffix}", source_type="TIER_1_OFFICIAL_UNIVERSITY",
+        retrieved_at=_utcnow(), status=status)
+    db.add(row)
+    db.commit()
+    try:
+        yield row
+    finally:
+        db.delete(row)
+        db.commit()
+
+
+def _per_university(db, limit: int = 200) -> dict:
+    body = er.plan(db, limit=limit)
+    return {row["university_id"]: row for row in body["universities"]}
+
+
+def _owner_of(db, entity_type: str, entity_id: int) -> int:
+    """Resolved independently of the implementation, straight from the relationships."""
+    if entity_type == "university":
+        return entity_id
+    if entity_type == "program":
+        return db.get(Program, entity_id).university_id
+    if entity_type == "program_requirement":
+        requirement = db.get(ProgramRequirement, entity_id)
+        return db.get(Program, requirement.program_id).university_id
+    raise AssertionError(f"no owner for {entity_type}")
+
+
+def test_glasgow_gets_no_phantom_claim_from_a_colliding_programme_id(db):
+    """The seeded catalogue has Glasgow at id 5 and a programme at id 5 owned by another
+    institution. Attributing by bare ``entity_id`` invented three Glasgow claims."""
+    glasgow = db.query(University).filter(University.name == "University of Glasgow").one()
+    colliding = db.get(Program, glasgow.id)
+    assert colliding is not None, "fixture: a programme whose id equals Glasgow's institution id"
+    owner = colliding.university_id
+    assert owner != glasgow.id, "fixture: the programme must not belong to Glasgow"
+
+    before = _per_university(db)
+    with _temporary_claim(db, entity_type="program", entity_id=glasgow.id):
+        after = _per_university(db)
+
+    assert after[owner]["claims_pending"] == before[owner]["claims_pending"] + 1
+    assert after[glasgow.id]["claims_pending"] == before[glasgow.id]["claims_pending"], \
+        "Glasgow must not be credited with a claim about another institution's programme"
+
+
+def test_two_entity_types_sharing_one_numeric_id_are_separated(db):
+    """``program`` and ``program_requirement`` can hold the same number; the type decides the owner."""
+    university = db.query(University).order_by(University.id).first()
+    program = (db.query(Program).filter(Program.university_id == university.id)
+               .order_by(Program.id).first())
+    requirement = (db.query(ProgramRequirement).filter(ProgramRequirement.program_id == program.id)
+                   .first())
+    assert program and requirement
+
+    owners = er._entity_owners(db)
+    assert owners[("program", program.id)] == program.university_id
+    assert owners[("program_requirement", requirement.id)] \
+        == _owner_of(db, "program_requirement", requirement.id)
+
+    before = _per_university(db)
+    with _temporary_claim(db, entity_type="program", entity_id=program.id,
+                          source_suffix="collision-program"):
+        with _temporary_claim(db, entity_type="program_requirement", entity_id=requirement.id,
+                              source_suffix="collision-requirement"):
+            after = _per_university(db)
+
+    gained = after[program.university_id]["claims_pending"] - \
+        before[program.university_id]["claims_pending"]
+    assert gained == 2, "both claims belong to this institution, under two different entity types"
+
+
+def test_institution_level_and_programme_level_facts_are_kept_apart(db):
+    glasgow = db.query(University).filter(University.name == "University of Glasgow").one()
+    uta = db.query(University).filter(University.name == "University of Texas at Arlington").one()
+
+    before = _per_university(db)
+    with _temporary_claim(db, entity_type="university", entity_id=glasgow.id,
+                          field_name="institution_type", value="PUBLIC"):
+        after = _per_university(db)
+
+    assert after[glasgow.id]["claims_pending"] == before[glasgow.id]["claims_pending"] + 1
+    assert after[uta.id]["claims_pending"] == before[uta.id]["claims_pending"]
+
+
+def test_uta_attribution_matches_exactly_the_facts_it_owns(db):
+    uta = db.query(University).filter(University.name == "University of Texas at Arlington").one()
+    row = _per_university(db)[uta.id]
+
+    truth_pending = truth_verified = 0
+    for claim in db.query(DataVerification).all():
+        try:
+            owner = _owner_of(db, claim.entity_type, claim.entity_id)
+        except AssertionError:
+            continue
+        if owner != uta.id:
+            continue
+        if (claim.status or "").upper() == "VERIFIED":
+            truth_verified += 1
+        else:
+            truth_pending += 1
+
+    assert (row["claims_pending"], row["claims_verified"]) == (truth_pending, truth_verified)
+
+
+def test_aggregate_totals_match_the_underlying_records(db):
+    body = er.plan(db)
+    rows = body["universities"]
+    truth_pending = truth_verified = 0
+    unattributed = 0
+    for claim in db.query(DataVerification).all():
+        try:
+            _owner_of(db, claim.entity_type, claim.entity_id)
+            owned = True
+        except AssertionError:
+            owned = False
+        if not owned:
+            unattributed += 1
+        elif (claim.status or "").upper() == "VERIFIED":
+            truth_verified += 1
+        else:
+            truth_pending += 1
+
+    assert sum(r["claims_pending"] for r in rows) == truth_pending
+    assert body["claims_verified_total"] == truth_verified
+    assert body["claims_unattributed"] == unattributed
+
+
+def test_two_rows_for_one_fact_from_different_sources_are_both_counted(db):
+    """Two sources for one catalogue figure are two evidence rows for one fact. The plan counts
+    both; collapsing them is a review-time decision, not something to do silently."""
+    program = db.query(Program).order_by(Program.id).first()
+    before = _per_university(db)[program.university_id]["claims_pending"]
+    with _temporary_claim(db, entity_type="program", entity_id=program.id,
+                          source_suffix="same-fact-a"):
+        with _temporary_claim(db, entity_type="program", entity_id=program.id,
+                              source_suffix="same-fact-b"):
+            after = _per_university(db)[program.university_id]["claims_pending"]
+    assert after == before + 2
+
+
+def test_pagination_does_not_change_what_a_page_reports(db):
+    """A caller that adds up the rows it received must get the total it was given."""
+    full = er.plan(db)
+    assert full["institutions_total"] == len(full["universities"])
+    assert full["truncated"] is False
+
+    page = er.plan(db, limit=1)
+    assert page["count"] == 1
+    assert page["truncated"] is True
+    assert page["institutions_total"] == full["institutions_total"]
+    assert page["claims_pending_total"] == page["universities"][0]["claims_pending"], \
+        "the page total must describe the page, not the whole register"
+    assert page["claims_unattributed"] == full["claims_unattributed"], \
+        "unattributed claims belong to no institution and cannot be paged away"
+
+    # Whatever page an institution appears on, its own counts must be identical: a paging bug
+    # would show the same institution with different numbers depending on the window.
+    full_by_id = {r["university_id"]: r for r in full["universities"]}
+    order = [r["university_id"] for r in full["universities"]]
+    for limit in (1, 2, 5, 10, full["institutions_total"]):
+        body = er.plan(db, limit=limit)
+        assert body["count"] == min(limit, body["institutions_total"])
+        assert [r["university_id"] for r in body["universities"]] == order[:limit], \
+            "paging must be stable and ordered"
+        assert body["claims_pending_total"] == sum(r["claims_pending"] for r in body["universities"])
+        assert body["claims_verified_total"] == sum(r["claims_verified"] for r in body["universities"])
+        for row in body["universities"]:
+            assert row == full_by_id[row["university_id"]], \
+                "an institution's counts must not depend on the page it is shown on"
+
+
+def test_an_institution_with_no_claims_reports_zero_and_every_gap(db):
+    """An empty corner of the queue is reported as empty, not omitted."""
+    body = er.plan(db)
+    empty = [r for r in body["universities"]
+             if r["claims_pending"] == 0 and r["claims_verified"] == 0]
+    assert empty, "the fixture has institutions with no claims"
+    row = empty[0]
+    assert row["claims_pending"] == 0 and row["claims_verified"] == 0
+    assert row["captured_sources"] == 0
+    assert row["checks"] == {}
+    assert row["missing_categories"] == list(er.PAGE_CATEGORIES)
+    assert row["bangladesh_eligibility"].startswith("UNKNOWN")
