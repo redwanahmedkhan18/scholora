@@ -385,14 +385,39 @@ if settings.celery_broker_url:  # pragma: no cover - needs a broker
 
 
 def scheduler_mode() -> str:
-    """What actually owns the schedule, not merely what was requested."""
+    """What actually owns the schedule, not merely what was requested.
+
+    **Precedence, and why it matters.** A deployment that sets
+    ``ALLOW_IN_PROCESS_SCHEDULER_IN_PRODUCTION`` is declaring that it has *no separate beat
+    service*; this process must then own the schedule. That declaration has to win over the mere
+    presence of a broker.
+
+    It did not. ``CELERY_BROKER_URL`` is *required* in production (readiness fails without it),
+    so the previous order returned ``"celery"`` for every production deployment, ``start_scheduler``
+    returned ``False``, and no scheduled job ever ran. That was the observed production state:
+    ``knowledge_chunks``, ``source_checks`` and ``monitor_jobs`` were all empty while readiness
+    was green. A Free hosting plan cannot run a background worker at all (Render background
+    workers start at a paid instance type), so "configure a broker and add a worker" is not an
+    available answer there - the opt-in is the only Free-compatible mechanism, and it must work.
+    """
+    if settings.is_production and settings.allow_in_process_scheduler_in_production:
+        return "in-process" if settings.scheduler_enabled else "disabled"
     if celery_app is not None:
         return "celery"
     if not settings.scheduler_enabled:
         return "disabled"
-    if settings.is_production and not settings.allow_in_process_scheduler_in_production:
-        return "disabled"
     return "in-process"
+
+
+def separate_worker_expected() -> bool:
+    """Whether a *separate* Celery worker process is part of this deployment.
+
+    A broker accepts a message whether or not any worker exists to consume it, so "the broker is
+    reachable" is not evidence that work will be done. Callers that enqueue must ask this instead:
+    when it is ``False``, this process is the only executor there is and the work has to happen
+    here.
+    """
+    return celery_app is not None and scheduler_mode() != "in-process"
 
 
 # ---------------------------------------------------- in-process scheduler
@@ -438,6 +463,15 @@ def start_scheduler() -> bool:
                 "for a deliberately single-instance deployment"
             )
         return False
+    if celery_app is not None:
+        # The two mechanisms must never run together: every job is idempotent *within* a run, but
+        # two schedulers firing the same job at the same moment is exactly the duplicate-
+        # notification path the dedupe keys exist to survive, not to invite. Say it loudly at
+        # startup, because the symptom (double reminders) appears hours later in an inbox.
+        log.warning(
+            "in-process scheduler enabled while CELERY_BROKER_URL is set: this process owns the "
+            "schedule. Do not also run a Celery beat service, or every scheduled job runs twice."
+        )
     _scheduler = _Scheduler()
     _scheduler.start()
     log.info("in-process scheduler started (%s jobs)", len(SCHEDULE))
