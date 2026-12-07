@@ -741,6 +741,18 @@ def verification_queue(status: Optional[str] = None, entity_type: Optional[str] 
             "retrieved_at": S._dt(r.retrieved_at), "verified_at": S._dt(r.verified_at),
             "review_due_at": S._dt(r.review_due_at),
             "conflict_with": _conflict_payload(r.conflict_with),
+            # The sentence on the official page that states this value (Campaign 68). NULL means
+            # no excerpt has been captured - never that none is needed. ``evidence_status`` tells a
+            # reviewer whether the page was read and disagreed (NOT_FOUND), carried the value only
+            # in navigation (BOILERPLATE_ONLY), or could not be read at all (FETCH_FAILED:*).
+            "evidence_excerpt": r.evidence_excerpt,
+            "evidence_location": r.evidence_location,
+            "evidence_status": r.evidence_status,
+            "evidence_text_hash": r.evidence_text_hash,
+            # Set when the page groups requirements by applicant country: the reviewer must not
+            # treat a Slovenia section as a general rule, and never as Bangladesh eligibility.
+            "evidence_scope": r.evidence_scope,
+            "evidence_captured_at": S._dt(r.evidence_captured_at),
         })
     return {
         "counts": {k: int(v) for k, v in counts.items()},
