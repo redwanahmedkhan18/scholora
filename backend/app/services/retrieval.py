@@ -418,7 +418,16 @@ def _chunk_for(entity_type: str, obj: Any, typed_ids: Optional[set[int]] = None,
             "source_url": None,
             "source_type": None,
             "verified_at": None,
-            "confidence": "VERIFIED",
+            # A country summary is editorial prose assembled from fields that carry no
+            # provenance of their own: ``countries`` has no ``source_url``, ``source_type`` or
+            # ``verified_at`` column at all (it does not use ``VerificationMixin``). This branch
+            # used to hard-code "VERIFIED" while setting every provenance field to ``None``,
+            # which manufactured a verified label over unsourced text - the exact
+            # "indexed therefore verified" error the policy exists to prevent. The chunk is
+            # still indexed (an operator must see the record exists) and it is still *not
+            # quotable*, because the read-time policy refuses a record with no verification
+            # date. The label now states that truth instead of contradicting it.
+            "confidence": "UNVERIFIED",
         }
 
     if entity_type == "professor":
