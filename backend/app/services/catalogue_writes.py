@@ -48,7 +48,7 @@ from sqlalchemy.orm import Session
 
 from app.core import verification_policy as policy
 from app.models.base import VerificationMixin
-from app.models.crm import DataVerification
+from app.models.crm import DataVerification, KnowledgeChunk
 from app.services import catalogue_changes
 
 log = logging.getLogger(__name__)
@@ -251,9 +251,27 @@ def apply_direct_edit(db: Session, *, model: Any, row: Any, payload: Dict[str, A
 
     log.info("direct edit invalidated verification of %s id=%s (%s), fields=%s",
              entity_type, row.id, previous_confidence, [f for f, _p, _n in plan])
+
+    # 4. Drop the passages generated from the old value. Indexing is a full rebuild, so a chunk
+    #    written before this edit keeps the *previous* figure in its text, and once a reviewer
+    #    re-verifies the corrected value the row is usable again - at which point the assistant
+    #    would quote the old number as verified. The read-time policy gates a chunk on the live
+    #    entity, which protects the window while the entity is unverified; it cannot protect the
+    #    window after re-verification, because the checked state and the quoted text then disagree.
+    #    A chunk that does not exist cannot be served, so the affected entity's chunks are removed
+    #    here and rebuilt by the next indexing run.
+    stale_chunks = (db.query(KnowledgeChunk)
+                    .filter(KnowledgeChunk.entity_type == entity_type,
+                            KnowledgeChunk.entity_id == row.id)
+                    .delete(synchronize_session=False))
+    if stale_chunks:
+        log.info("removed %d stale knowledge chunk(s) for %s id=%s",
+                 stale_chunks, entity_type, row.id)
+
     return {
         "changed_fields": applied,
         "invalidated": True,
         "material_fields": [field for field, _previous, _new in plan],
         "previous_confidence": previous_confidence,
+        "stale_chunks_removed": int(stale_chunks or 0),
     }
