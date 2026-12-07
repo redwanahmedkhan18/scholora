@@ -798,6 +798,58 @@ def verification_resolve(verification_id: int, body: ResolveIn,
     return result
 
 
+@router.get("/verification/prepare/plan")
+def verification_prepare_plan(limit: int = Query(default=200, le=500),
+                              db: Session = Depends(get_db),
+                              user: User = Depends(require_reviewer)):
+    """What is reviewable, per institution, and what evidence is still missing.
+
+    Inventory only: no network call and no write. It answers the question the review queue could not
+    answer before - which of the 23 institutions has *captured evidence* at all - and names the
+    categories that are still empty instead of leaving a reviewer to guess.
+    """
+    from app.services import evidence_review
+
+    _ = user
+    return evidence_review.plan(db, limit=limit)
+
+
+class EvidencePrepareIn(BaseModel):
+    #: Recording evidence is a write; it stays off unless a reviewer asks for it explicitly.
+    persist: bool = False
+    max_pages: int = Field(default=6, ge=1, le=12)
+
+
+@router.post("/verification/prepare/{university_id}")
+def verification_prepare(university_id: int, body: Optional[EvidencePrepareIn] = None,
+                         db: Session = Depends(get_db),
+                         user: User = Depends(require_reviewer)):
+    """Discover this institution's official pages and propose claims from them.
+
+    Defaults to a dry run that writes nothing, so a reviewer can see exactly which pages would be
+    cited before any row is created. Every claim it writes is ``NEEDS_REVIEW``; this endpoint can
+    not produce a verified one, and the reviewer decides each claim through
+    ``POST /verification/{id}/resolve``.
+    """
+    from app.services import evidence_review
+
+    options = body or EvidencePrepareIn()
+    university = db.get(University, university_id)
+    if not university:
+        raise HTTPException(404, "university not found")
+
+    result = evidence_review.prepare(db, university, persist=options.persist,
+                                     max_pages=options.max_pages)
+    if options.persist:
+        _audit(db, user, "PREPARE_EVIDENCE", entity_type="university",
+               entity_id=university.id, pages=len(result["pages"]),
+               claims=result["claims"])
+        db.commit()
+    else:
+        db.rollback()
+    return result
+
+
 @router.post("/verification/{verification_id}/withdraw")
 def verification_withdraw(verification_id: int, body: WithdrawIn,
                          db: Session = Depends(get_db),
