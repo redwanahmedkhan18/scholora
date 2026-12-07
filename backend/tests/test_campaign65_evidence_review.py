@@ -28,7 +28,6 @@ The tests below pin the invariants that keep this honest:
 from __future__ import annotations
 
 import pytest
-
 from app.models.crm import DataVerification, SourceCheck
 from app.models.cycle import SourceSnapshot
 from app.models.education import Program, ProgramRequirement, University
