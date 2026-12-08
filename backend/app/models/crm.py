@@ -71,6 +71,14 @@ class StudentProfile(Base, TimestampMixin):
     cgpa: Mapped[Optional[float]] = mapped_column(Float)
     cgpa_scale: Mapped[Optional[float]] = mapped_column(Float, default=4.0)
     graduation_year: Mapped[Optional[int]] = mapped_column(Integer)
+    #: Campaign 75. "3" and "4" are the answer that decides whether a Bangladeshi bachelor's is even
+    #: comparable with a programme that asks for four years, and the old profile could not express
+    #: it - so the engine had no choice but to assume. NULL means the student has not said.
+    qualification_duration_years: Mapped[Optional[float]] = mapped_column(Float)
+    #: Where the qualification was awarded (ISO 3166-1 alpha-2 or a country name). This is what
+    #: decides whether a Bangladesh-specific equivalency rule applies at all; NULL is "not stated",
+    #: never "Bangladesh by default".
+    awarding_country: Mapped[Optional[str]] = mapped_column(String(80))
     study_gap_years: Mapped[Optional[float]] = mapped_column(Float, default=0)
     backlogs: Mapped[Optional[int]] = mapped_column(Integer, default=0)
     completed_subjects: Mapped[List[str]] = mapped_column(JSONType, default=list)

@@ -3,6 +3,15 @@
 import Link from "next/link";
 import { useState } from "react";
 import { LEVEL_LABEL, money, months } from "@/lib/format";
+import {
+  type EligibilityAssessment,
+  EVIDENCE_LABEL,
+  OUTCOME_LABEL,
+  OUTCOME_STYLE,
+  VERDICT_STYLE,
+  dimensionsToShow,
+  verdictOf,
+} from "@/lib/eligibility";
 import { setProfileToken, syncShortlist } from "@/lib/portal";
 import { storedUtm, track } from "@/lib/track";
 
@@ -11,7 +20,8 @@ type Dict = Record<string, any>;
 const EMPTY = {
   full_name: "", email: "", phone: "", nationality: "Bangladesh", city: "Dhaka",
   highest_qualification: "Bachelor", major: "", institution: "", cgpa: "", cgpa_scale: "4",
-  graduation_year: "", study_gap_years: "", backlogs: "", completed_subjects: "",
+  graduation_year: "", awarding_country: "", qualification_duration_years: "",
+  study_gap_years: "", backlogs: "", completed_subjects: "",
   english_test: "IELTS", ielts_overall: "", ielts_lowest_band: "", toefl_ibt: "", pte_academic: "",
   duolingo: "", moi_available: false, gre_score: "", gmat_score: "",
   work_experience_years: "", job_title: "", research_experience: "", publications_count: "",
@@ -47,6 +57,11 @@ export default function Assessment({ countries, degreeLevels = [], vocab = {}, i
     nationality: f.nationality, city: f.city || null,
     highest_qualification: f.highest_qualification, major: f.major || null, institution: f.institution || null,
     cgpa: num(f.cgpa), cgpa_scale: num(f.cgpa_scale) ?? 4, graduation_year: num(f.graduation_year),
+    // Campaign 75: "where was it awarded" decides whether a Bangladesh-specific equivalency rule
+    // applies at all, and a 3-year and a 4-year bachelor's are not interchangeable. Both stay
+    // empty when unanswered - the backend treats an empty value as unknown, never as Bangladesh.
+    awarding_country: f.awarding_country || null,
+    qualification_duration_years: num(f.qualification_duration_years),
     study_gap_years: num(f.study_gap_years), backlogs: num(f.backlogs),
     completed_subjects: list(f.completed_subjects),
     english_test: f.english_test, ielts_overall: num(f.ielts_overall), ielts_lowest_band: num(f.ielts_lowest_band),
@@ -181,6 +196,19 @@ export default function Assessment({ countries, degreeLevels = [], vocab = {}, i
               <Text label="CGPA" value={f.cgpa} onChange={(v) => set("cgpa", v)} type="number" placeholder="3.60" />
               <Select label="CGPA scale" value={f.cgpa_scale} onChange={(v) => set("cgpa_scale", v)} options={vocab.cgpa_scales ?? []} />
             </Row>
+            <Row>
+              <Select label="Where was it awarded?" value={f.awarding_country}
+                onChange={(v) => set("awarding_country", v)}
+                options={["", ...countries.map((c) => c.name)]}
+                labels={{ "": "Not stated" }} />
+              <Text label="How long did it take? (years)" value={f.qualification_duration_years}
+                onChange={(v) => set("qualification_duration_years", v)} type="number" placeholder="4" />
+            </Row>
+            <p className="text-[11px] text-slate-500">
+              Both answers change what we can check: a Bangladeshi qualification is assessed against
+              the university&rsquo;s own statement about it, and a three-year degree is not treated as a
+              four-year one.
+            </p>
             <Row>
               <Text label="Study gap (years)" value={f.study_gap_years} onChange={(v) => set("study_gap_years", v)} type="number" placeholder="0" />
               <Text label="Backlogs / retakes" value={f.backlogs} onChange={(v) => set("backlogs", v)} type="number" placeholder="0" />
@@ -370,12 +398,17 @@ function Results({ result, eligibility, scholarships, brochure, leadSent, portal
         </div>
       )}
 
+      {eligibility?.assessment && (
+        <EligibilityCard assessment={eligibility.assessment as EligibilityAssessment}
+          programName={eligibility.program?.name} />
+      )}
+
       {eligibility?.eligibility && (
-        <div className="rounded-xl border border-slate-200 p-4">
-          <h3 className="text-sm font-bold text-slate-900">
-            Eligibility detail — {eligibility.program?.name}
-          </h3>
-          <p className="mt-1 text-xs text-slate-600">{eligibility.eligibility.summary}</p>
+        <details className="rounded-xl border border-slate-200 p-4">
+          <summary className="cursor-pointer text-sm font-bold text-slate-900">
+            Your figures against the recorded minimums — not an eligibility decision
+          </summary>
+          <p className="mt-2 text-xs text-slate-600">{eligibility.eligibility.summary}</p>
           <ul className="mt-3 space-y-1.5">
             {(eligibility.eligibility.checks ?? []).map((c: Dict) => (
               <li key={c.criterion} className="flex flex-wrap items-center gap-2 text-xs">
@@ -385,7 +418,7 @@ function Results({ result, eligibility, scholarships, brochure, leadSent, portal
               </li>
             ))}
           </ul>
-        </div>
+        </details>
       )}
 
       <ul className="space-y-3">
@@ -457,6 +490,102 @@ function Results({ result, eligibility, scholarships, brochure, leadSent, portal
             discretionary.
           </p>
         </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------- eligibility assessment */
+/**
+ * The evidence-aware verdict (Campaign 75).
+ *
+ * Three separate things are shown and never merged: what the institution requires and how strong
+ * the evidence for it is, what the applicant's own answers satisfy, and what is simply unknown.
+ * Green appears only for ELIGIBLE; an unknown result is neutral, never red, because "we cannot
+ * determine this from official evidence" is not a rejection.
+ */
+function EligibilityCard({ assessment, programName }: {
+  assessment: EligibilityAssessment; programName?: string;
+}) {
+  const verdict = verdictOf(assessment);
+  const style = VERDICT_STYLE[verdict];
+  const dims = dimensionsToShow(assessment);
+  const missing = assessment.missing_information ?? [];
+
+  return (
+    <div className="rounded-xl border border-slate-200 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-bold text-slate-900">
+            Eligibility assessment{programName ? ` — ${programName}` : ""}
+          </h3>
+          <p className="mt-1 text-xs text-slate-600">
+            What the institution requires, whether your qualification is accepted, and whether you
+            are eligible are three different things. This card reports only what our evidence
+            supports.
+          </p>
+        </div>
+        <span className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ring-1 ${style.className}`}>
+          {style.label}
+        </span>
+      </div>
+
+      {assessment.explanation && (
+        <p className="mt-3 text-xs leading-relaxed text-slate-700">{assessment.explanation}</p>
+      )}
+
+      <ul className="mt-3 space-y-2">
+        {dims.map((dim) => (
+          <li key={dim.key} className="rounded-lg border border-slate-100 bg-slate-50/60 p-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ring-1 ${OUTCOME_STYLE[dim.outcome]}`}>
+                {OUTCOME_LABEL[dim.outcome]}
+              </span>
+              <span className="text-xs font-semibold text-slate-800">{dim.label}</span>
+              {!dim.mandatory && (
+                <span className="text-[10px] uppercase tracking-wide text-slate-400">optional</span>
+              )}
+            </div>
+            {dim.requirement?.value && (
+              <p className="mt-1 text-[11px] text-slate-700">
+                <span className="font-semibold">Recorded requirement:</span> {dim.requirement.value}
+              </p>
+            )}
+            <p className="mt-0.5 text-[11px] text-slate-500">
+              Evidence: {EVIDENCE_LABEL[dim.evidence_status] ?? dim.evidence_status}
+              {dim.evidence?.verified_at
+                ? ` · checked ${String(dim.evidence.verified_at).slice(0, 10)}`
+                : ""}
+            </p>
+            {dim.notes?.map((note: string, i: number) => (
+              <p key={i} className="mt-1 text-[11px] leading-relaxed text-slate-600">{note}</p>
+            ))}
+            {dim.evidence?.source_url && (
+              <a href={dim.evidence.source_url} target="_blank" rel="noopener noreferrer nofollow"
+                className="mt-1 inline-block text-[11px] font-semibold text-brand-800 underline">
+                Open the official source ↗
+              </a>
+            )}
+          </li>
+        ))}
+      </ul>
+
+      {missing.length > 0 && (
+        <div className="mt-3 rounded-lg bg-sky-50 p-2.5 ring-1 ring-sky-200">
+          <p className="text-[11px] font-bold text-sky-900">To take this further we would need only:</p>
+          <ul className="mt-1 list-disc pl-4 text-[11px] text-sky-900/90">
+            {missing.slice(0, 5).map((item) => (
+              <li key={item.dimension + item.ask}>{item.ask}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {verdict === "UNKNOWN" && (
+        <p className="mt-3 text-[11px] text-slate-500">
+          An unknown result is not a rejection. It means the official evidence needed to answer is
+          missing, and a counselor can help you find it.
+        </p>
       )}
     </div>
   );

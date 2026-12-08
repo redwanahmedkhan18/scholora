@@ -150,16 +150,27 @@ def evaluate(student: Dict[str, Any], program: Program, req: Optional[ProgramReq
 
     worst = max((_ORDER[c["status"]] for c in checks), default=0)
     overall = [k for k, v in _ORDER.items() if v == worst][0]
+    # Campaign 75 (C71-5): this engine compares an applicant against recorded *minimums*. That is
+    # not an eligibility decision, and the wording may not let a student read it as one - "all
+    # minimums met" is compatible with the qualification itself being unaccepted. The evidence-aware
+    # decision lives in ``services.eligibility_assessment``; this summary must stay a statement about
+    # minimums only.
     if overall == MEETS:
-        summary = "The stated published requirements for this program appear to be met."
+        summary = ("Every recorded minimum for this programme is met by the information provided. "
+                   "This compares your figures with the published minimums; it is not a finding that "
+                   "you are eligible.")
     elif overall == PARTIALLY:
-        summary = "Most stated requirements appear to be met; one or more criteria are marginal and need counselor review."
+        summary = ("Most recorded minimums are met; one or more are marginal and need counselor "
+                   "review. This is not an eligibility decision.")
     elif overall == REVIEW:
-        summary = "Some criteria require manual review by a counselor or confirmation from the university."
+        summary = ("Some criteria require manual review by a counselor or confirmation from the "
+                   "university.")
     elif overall == UNAVAILABLE:
-        summary = "Verified information is currently unavailable for one or more criteria. Please confirm with the university or a counselor before applying."
+        summary = ("Verified information is currently unavailable for one or more criteria. Please "
+                   "confirm with the university or a counselor before applying.")
     else:
-        summary = "One or more stated minimum requirements do not appear to be met based on the information provided."
+        summary = ("One or more recorded minimums are not met by the information provided. The "
+                   "institution makes the admission decision.")
     return {"overall": overall, "checks": checks, "summary": summary}
 
 

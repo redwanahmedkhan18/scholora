@@ -67,7 +67,7 @@ _OUTCOME = r"(admission|admit|accept|acceptance|get\s+in|getting\s+in|offer|visa
 
 #: Intents whose answer is a policy statement rather than a fact about a record. They carry no
 #: citations by design, so the "no evidence" fallback must not overwrite them.
-POLICY_INTENTS = frozenset({"admission_guarantee"})
+POLICY_INTENTS = frozenset({"admission_guarantee", "visa"})
 
 PROHIBITED_CLAIMS: list[tuple[str, re.Pattern[str]]] = [
     # A number presented as an outcome likelihood, in any word order.

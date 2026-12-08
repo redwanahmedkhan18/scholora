@@ -61,3 +61,7 @@ from app.models.education import (  # noqa: F401
     UniversityPartnership,
     UniversityRanking,
 )
+from app.models.eligibility import (  # noqa: F401
+    EligibilityAssessment,
+    EligibilityAssessmentItem,
+)
