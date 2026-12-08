@@ -266,6 +266,29 @@ class DataVerification(Base, TimestampMixin):
     #: that forgot to pass a status silently certified the field.
     status: Mapped[str] = mapped_column(String(20), default="NEEDS_REVIEW")
     conflict_with: Mapped[Optional[str]] = mapped_column(Text)
+    #: The sentence on the official page that states this claim's value (Campaign 68). The first
+    #: preparation stored the first 600 characters of the page instead, which on every real
+    #: institutional site is a masthead, a cookie banner and a menu: 0 of 73 prepared facts had
+    #: their supporting sentence inside it. NULL means no excerpt was captured - it never means
+    #: "no excerpt needed", and it is never filled with invented text.
+    evidence_excerpt: Mapped[Optional[str]] = mapped_column(Text)
+    #: Where on the page it was found: the heading trail and the block's position within the page.
+    evidence_location: Mapped[Optional[str]] = mapped_column(String(300))
+    #: EXTRACTED / NOT_FOUND / BOILERPLATE_ONLY / NO_CONTENT. A failure is recorded as itself so a
+    #: reviewer can tell "the page does not say this" from "nobody has looked yet".
+    evidence_status: Mapped[Optional[str]] = mapped_column(String(40))
+    #: Fingerprint of the prose the excerpt was taken from. It differs from the snapshot's
+    #: ``text_hash`` when the page changed between capture and excerpting - the reviewer sees that
+    #: the quotation comes from a later reading than the stored snapshot.
+    evidence_text_hash: Mapped[Optional[str]] = mapped_column(String(64))
+    #: The country whose section the passage sits in, when a page groups requirements by applicant
+    #: country. "Slovenia" here means the sentence is about Slovenian applicants and cannot support
+    #: an unscoped claim - and never a Bangladesh claim (Campaign 68 measured this on Coventry's
+    #: country-by-country table, where "6.0" sits under Slovenia and "2.5" under Germany's Abitur).
+    evidence_scope: Mapped[Optional[str]] = mapped_column(String(80))
+    #: When the excerpt was taken. Later than ``retrieved_at`` whenever a fresh observation was
+    #: needed; the original snapshot is left exactly as it was.
+    evidence_captured_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
 
 
 class CatalogueChange(Base, TimestampMixin):
