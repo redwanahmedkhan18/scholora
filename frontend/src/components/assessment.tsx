@@ -10,6 +10,7 @@ import {
   OUTCOME_STYLE,
   VERDICT_STYLE,
   dimensionsToShow,
+  reassessmentRequired,
   verdictOf,
 } from "@/lib/eligibility";
 import { setProfileToken, syncShortlist } from "@/lib/portal";
@@ -534,6 +535,16 @@ function EligibilityCard({ assessment, programName }: {
         <p className="mt-3 text-xs leading-relaxed text-slate-700">{assessment.explanation}</p>
       )}
 
+      {reassessmentRequired(assessment) && (
+        <p className="mt-2 rounded-lg bg-amber-50 p-2.5 text-[11px] font-semibold text-amber-900 ring-1 ring-amber-200">
+          The evidence behind this assessment has changed since it was made
+          {assessment.stored_verdict
+            ? ` (it said ${assessment.stored_verdict.replace(/_/g, " ").toLowerCase()})`
+            : ""}
+          . Re-assessment is required before relying on it.
+        </p>
+      )}
+
       <ul className="mt-3 space-y-2">
         {dims.map((dim) => (
           <li key={dim.key} className="rounded-lg border border-slate-100 bg-slate-50/60 p-2.5">
@@ -553,10 +564,26 @@ function EligibilityCard({ assessment, programName }: {
             )}
             <p className="mt-0.5 text-[11px] text-slate-500">
               Evidence: {EVIDENCE_LABEL[dim.evidence_status] ?? dim.evidence_status}
+              {dim.evidence?.evidence_scope ? ` · scope: ${dim.evidence.evidence_scope}` : ""}
               {dim.evidence?.verified_at
                 ? ` · checked ${String(dim.evidence.verified_at).slice(0, 10)}`
                 : ""}
             </p>
+            {dim.evidence?.evidence_excerpt && (
+              <blockquote className="mt-1 border-l-2 border-slate-300 pl-2 text-[11px] italic leading-relaxed text-slate-600">
+                &ldquo;{dim.evidence.evidence_excerpt}&rdquo;{" "}
+                <span className="not-italic text-slate-400">— the institution&rsquo;s own words</span>
+              </blockquote>
+            )}
+            {dim.provided && Object.keys(dim.provided).length > 0 && (
+              <p className="mt-1 text-[11px] text-slate-500">
+                Your information used here:{" "}
+                {Object.entries(dim.provided)
+                  .filter(([, value]) => value !== null && value !== undefined && value !== "")
+                  .map(([key, value]) => `${key.replace(/_/g, " ")} ${String(value)}`)
+                  .join(" · ")}
+              </p>
+            )}
             {dim.notes?.map((note: string, i: number) => (
               <p key={i} className="mt-1 text-[11px] leading-relaxed text-slate-600">{note}</p>
             ))}
@@ -587,6 +614,15 @@ function EligibilityCard({ assessment, programName }: {
           missing, and a counselor can help you find it.
         </p>
       )}
+
+      <p className="mt-3 border-t border-slate-100 pt-2 text-[10px] text-slate-400">
+        {assessment.computed_at
+          ? `Assessed ${String(assessment.computed_at).slice(0, 19).replace("T", " ")} UTC`
+          : "Assessment time not recorded"}
+        {assessment.evaluator_version ? ` · engine ${assessment.evaluator_version}` : ""}
+        {assessment.policy_version ? ` · policy ${assessment.policy_version}` : ""}
+        {" · a change to the evidence makes this assessment out of date"}
+      </p>
     </div>
   );
 }

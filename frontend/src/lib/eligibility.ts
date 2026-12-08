@@ -42,17 +42,21 @@ export type EligibilityDimension = {
   scope: string;
   mandatory: boolean;
   requirement: { value?: string | null; source_url?: string | null };
-  provided?: Record<string, unknown>;
   evidence_status: EvidenceStatus;
   applicant_status: string;
   outcome: DimensionOutcome;
   missing_information: string[];
   notes: string[];
+  /** What the applicant's own answers contributed (never evidence about a rule). */
+  provided?: Record<string, unknown>;
   evidence: {
     source_url?: string | null;
     verified_at?: string | null;
     verified_by?: string | null;
+    /** The sentence the reviewer read. NULL means none was captured - never invented text. */
     evidence_excerpt?: string | null;
+    /** The country section a passage sits in (e.g. "Bangladesh") when a page groups by country. */
+    evidence_scope?: string | null;
   };
 };
 
@@ -65,7 +69,12 @@ export type EligibilityAssessment = {
   citations: Array<{ label: string; url: string; verified_at?: string | null }>;
   conflicts?: string[];
   evaluator_version?: string;
+  policy_version?: string;
   computed_at?: string;
+  /** Present when reading a *stored* assessment whose evidence has changed since it was made. */
+  stale?: boolean;
+  stored_verdict?: EligibilityVerdict;
+  current_verdict?: EligibilityVerdict;
 };
 
 /** Display weight per verdict. Green is reserved for the one verdict that earned it. */
@@ -142,4 +151,19 @@ export function dimensionsToShow(value: EligibilityAssessment | null | undefined
   return (value?.dimensions ?? []).filter(
     (dim) => dim.outcome !== "NOT_APPLICABLE" && (dim.requirement?.value || dim.notes?.length),
   );
+}
+
+/**
+ * Whether a stored assessment must be re-run before it is relied on.
+ *
+ * The API sets `stale` when the evidence behind a stored verdict has changed. A stale assessment is
+ * never presented as current, whatever its stored verdict said.
+ */
+export function reassessmentRequired(value: EligibilityAssessment | null | undefined): boolean {
+  return Boolean(value?.stale);
+}
+
+/** The country scope a dimension's evidence was recorded under, when the source states one. */
+export function evidenceScope(value: EligibilityDimension | null | undefined): string | null {
+  return value?.evidence?.evidence_scope ?? null;
 }

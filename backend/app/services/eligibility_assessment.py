@@ -443,6 +443,37 @@ def _academic_equivalency(
         "missing_information": [], "evidence": claim_evidence,
     }
 
+    # The read-time policy's verdict on the claim behind this statement (Campaign 76): an approval
+    # that has aged out is not a current statement, and saying so is different from saying "none".
+    evidence_state = _text(state.get("evidence_status")).upper()
+    if not state.get("unresolved_conflict"):
+        if evidence_state == "OUTDATED":
+            return {**base,
+                    "evidence_status": EVIDENCE_OUTDATED, "applicant_status": NOT_ASSESSED,
+                    "outcome": OUTCOME_UNKNOWN,
+                    "notes": ["The institution's Bangladesh-specific statement is recorded but its "
+                              "approval has aged out of our review window, so it cannot support a "
+                              "current answer until a reviewer re-confirms it."]}
+        if evidence_state == "NEEDS_REVIEW":
+            return {**base,
+                    "evidence_status": EVIDENCE_NEEDS_REVIEW, "applicant_status": NOT_ASSESSED,
+                    "outcome": OUTCOME_UNKNOWN,
+                    "notes": ["A Bangladesh-specific statement is recorded for this institution but "
+                              "no reviewer has approved it, so it is not used."]}
+
+    if state.get("unresolved_conflict"):
+        # Campaign 76: the register holds a verified statement *and* an unresolved dispute about
+        # Bangladeshi qualifications for this institution. Using the survivor would be choosing the
+        # convenient source, which is exactly what this engine refuses to do.
+        return {**base,
+                "evidence_status": EVIDENCE_CONFLICTING, "applicant_status": NOT_ASSESSED,
+                "outcome": OUTCOME_CONFLICTING,
+                "notes": [
+                    "Our verification register holds conflicting official statements about "
+                    "Bangladeshi qualifications for this institution, and the conflict has not been "
+                    "resolved by a reviewer. Eligibility cannot be decided until it is.",
+                ]}
+
     if status == "VERIFIED_BANGLADESH_ELIGIBLE" and verified:
         return {**base,
                 "evidence_status": EVIDENCE_VERIFIED, "applicant_status": SATISFIED,
@@ -923,8 +954,10 @@ def _explain(verdict: str, dimensions: Sequence[Dict[str, Any]]) -> str:
                 "; ".join(unknown) + ".")
     if verdict == CONFLICTING_EVIDENCE:
         names = [d["label"] for d in failing if d["outcome"] == OUTCOME_CONFLICTING]
-        return ("Official sources disagree about " + "; ".join(names) +
-                ", so no decision is made until a reviewer resolves the conflict.")
+        # Precisely worded: the register holds an unresolved conflict *for the requirement these
+        # dimensions read from*, which is not the same as several independent disagreements.
+        return ("Our verification register holds an unresolved conflict for: " + "; ".join(names) +
+                ", so no decision is made until a reviewer resolves it.")
     if verdict == INSUFFICIENT_INFORMATION:
         names = [d["label"] for d in failing if d["outcome"] == OUTCOME_INSUFFICIENT]
         return "We need more of your information before this can be assessed: " + "; ".join(names) + "."

@@ -718,12 +718,16 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
     if intent == "visa":
         where = f" for {named.name}" if named is not None else ""
         return {"intent": intent, "grounded": False, "citations": [], "disclaimer": None,
+                # Wording note: each sentence opens with a policy/abstention phrase the claim
+                # validator recognises (_NOTICE_RE), because "visa" is otherwise a category trigger
+                # and the sentence would be withheld as an unsupported claim - leaving the student
+                # only the pointer sentence (Campaign 76).
                 "answer": (f"Visa and immigration permission{where} is decided by a government, not "
-                           f"by the university, and it is a separate question from admission. We hold "
-                           f"no verified immigration record to quote here, and an offer of admission "
-                           f"is not a visa. The only reliable source is the official immigration "
-                           f"authority of the country you will study in - a counselor can point you "
-                           f"to the right one."),
+                           f"by the university, and it is a separate question from admission. "
+                           f"I don't have a verified immigration record to quote here, and an offer "
+                           f"of admission is not a visa. The only reliable source is the official "
+                           f"immigration authority of the country you will study in - a counselor "
+                           f"can point you to the right one."),
                 "data": ({"institution": {"name": named.name, "slug": named.slug}}
                          if named is not None else {}),
                 "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}

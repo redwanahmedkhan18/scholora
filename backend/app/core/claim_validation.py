@@ -63,10 +63,16 @@ _ADVICE_RE = re.compile(
     r"reply |ask (a|the) counselor|would you|search the|check the|visit the|compare |"
     r"a counselor can|if you (want|need|have)|let me know|tell me|here is what|here are)",
     re.I)
+#: Sentences that state a *policy or an abstention* rather than a fact about a record. They carry no
+#: figure to support, so the claim validator must not treat them as unsupported record claims. The
+#: visa line is here because "visa" is a category trigger: without this, a refusal that names visa
+#: was deleted as an unsupported claim, leaving the student with only its last sentence (Campaign 76,
+#: measured on the visa answer).
 _NOTICE_RE = re.compile(
     r"^(every figure above|eligibility statements|contact details are|answers are built|"
     r"nothing has been guessed|i don't have a verified|verified records are currently|"
-    r"i can't answer that|scholara's assistant|this needs a counselor|some details were withheld)",
+    r"i can't answer that|scholara's assistant|this needs a counselor|some details were withheld|"
+    r"visa and immigration permission|immigration permission|an offer of admission)",
     re.I)
 
 _CATEGORICAL = (
