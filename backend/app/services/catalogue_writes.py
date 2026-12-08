@@ -48,7 +48,7 @@ from sqlalchemy.orm import Session
 
 from app.core import verification_policy as policy
 from app.models.base import VerificationMixin
-from app.models.crm import DataVerification
+from app.models.crm import DataVerification, KnowledgeChunk
 from app.services import catalogue_changes
 
 log = logging.getLogger(__name__)
@@ -251,9 +251,40 @@ def apply_direct_edit(db: Session, *, model: Any, row: Any, payload: Dict[str, A
 
     log.info("direct edit invalidated verification of %s id=%s (%s), fields=%s",
              entity_type, row.id, previous_confidence, [f for f, _p, _n in plan])
+
+    # 4. Drop the passages generated from the old value. Indexing is a full rebuild, so a chunk
+    #    written before this edit keeps the *previous* figure in its text, and once a reviewer
+    #    re-verifies the corrected value the row is usable again - at which point the assistant
+    #    would quote the old number as verified. The read-time policy gates a chunk on the live
+    #    entity, which protects the window while the entity is unverified; it cannot protect the
+    #    window after re-verification, because the checked state and the quoted text then disagree.
+    #    A chunk that does not exist cannot be served, so the affected chunks are removed here and
+    #    rebuilt by the next indexing run.
+    #
+    #    A requirement's figures are not only in its own chunk: ``retrieval._chunk_for`` folds
+    #    them into the *programme* passage ("IELTS overall 6.0"). Removing only the entity's own
+    #    chunks would leave the programme text quoting the superseded number, so the owning
+    #    programme is invalidated with it (Campaign 71, C71-2).
+    targets: List[Tuple[str, int]] = [(entity_type, int(row.id))]
+    owner_program_id = getattr(row, "program_id", None)
+    if entity_type == "program_requirement" and owner_program_id is not None:
+        targets.append(("program", int(owner_program_id)))
+
+    stale_chunks = 0
+    for target_type, target_id in targets:
+        stale_chunks += (db.query(KnowledgeChunk)
+                         .filter(KnowledgeChunk.entity_type == target_type,
+                                 KnowledgeChunk.entity_id == target_id)
+                         .delete(synchronize_session=False))
+    if stale_chunks:
+        log.info("removed %d stale knowledge chunk(s) for %s",
+                 stale_chunks, ", ".join(f"{t} id={i}" for t, i in targets))
+
     return {
         "changed_fields": applied,
         "invalidated": True,
         "material_fields": [field for field, _previous, _new in plan],
         "previous_confidence": previous_confidence,
+        "stale_chunks_removed": int(stale_chunks or 0),
+        "invalidated_chunk_owners": [f"{t}:{i}" for t, i in targets],
     }

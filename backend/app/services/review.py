@@ -188,6 +188,26 @@ def recompute_entity_confidence(db: Session, entity_type: str, entity_id: int) -
     return explain_entity_state(db, entity_type, entity_id)["state"]
 
 
+def reapply_entity_state(db: Session, entity_type: str, entity_id: int, *, actor_email: str) -> str:
+    """Write the derived state again after a decision made outside the review queue (C71-3).
+
+    A field decision writes the entity state as part of itself, but it is only half of the question
+    in one ordering: when a reviewer approves a *corrected* value while the catalogue change that
+    produced it is still ``PENDING``, the promotion is deliberately withheld - the register supports
+    the value, the change does not yet. Deciding the change afterwards is the other half, and
+    without this the record keeps a NULL verification date forever, so
+    ``verification_policy.is_answerable`` refuses it and the corrected figure never reaches the
+    index. That is a workflow that can only ever withhold.
+
+    Safe by construction: the state is re-derived from the register here, and
+    :func:`_apply_entity_state` only promotes while no field's current row disagrees. A change
+    decided before the field was reviewed therefore still changes nothing.
+    """
+    state = recompute_entity_confidence(db, entity_type, entity_id)
+    _apply_entity_state(db, entity_type, entity_id, state, actor_email)
+    return state
+
+
 def explain_entity_state(db: Session, entity_type: str, entity_id: int) -> Dict[str, Any]:
     """The derived state, and - when it is withheld - an explicit, caller-safe reason (C2-10).
 

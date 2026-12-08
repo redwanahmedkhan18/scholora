@@ -31,7 +31,15 @@ from app.core.deps import require_reviewer, require_role
 from app.models.crm import AuditLog, DataVerification, ImportBatch, ImportRow, User
 from app.models.education import Country, Program, University
 from app.services import email as email_service
-from app.services import email_templates, identity, importer, readiness, retrieval, source_verification
+from app.services import (
+    email_templates,
+    identity,
+    importer,
+    readiness,
+    retrieval,
+    review,
+    source_verification,
+)
 
 router = APIRouter()
 
@@ -741,6 +749,18 @@ def verification_queue(status: Optional[str] = None, entity_type: Optional[str] 
             "retrieved_at": S._dt(r.retrieved_at), "verified_at": S._dt(r.verified_at),
             "review_due_at": S._dt(r.review_due_at),
             "conflict_with": _conflict_payload(r.conflict_with),
+            # The sentence on the official page that states this value (Campaign 68). NULL means
+            # no excerpt has been captured - never that none is needed. ``evidence_status`` tells a
+            # reviewer whether the page was read and disagreed (NOT_FOUND), carried the value only
+            # in navigation (BOILERPLATE_ONLY), or could not be read at all (FETCH_FAILED:*).
+            "evidence_excerpt": r.evidence_excerpt,
+            "evidence_location": r.evidence_location,
+            "evidence_status": r.evidence_status,
+            "evidence_text_hash": r.evidence_text_hash,
+            # Set when the page groups requirements by applicant country: the reviewer must not
+            # treat a Slovenia section as a general rule, and never as Bangladesh eligibility.
+            "evidence_scope": r.evidence_scope,
+            "evidence_captured_at": S._dt(r.evidence_captured_at),
         })
     return {
         "counts": {k: int(v) for k, v in counts.items()},
@@ -970,11 +990,24 @@ def verification_change_decide(change_id: int, body: ChangeDecisionIn,
     # An approved change is a statement about the evidence, not about the value: the stored
     # record keeps NEEDS_REVIEW until a reviewer confirms the field itself, so this action can
     # never promote a figure straight to "official".
+    #
+    # But it *is* the second half of one ordering (C71-3): a reviewer who confirms a corrected
+    # value while this change is still pending has their promotion withheld, and nothing would ever
+    # retry it - the record would keep no verification date and the corrected figure would stay
+    # unanswerable for good. Re-deriving here is safe because the derivation reads the register and
+    # ``review._apply_entity_state`` only promotes while no current field row disagrees: a change
+    # decided before the field was reviewed still certifies nothing.
+    derived = None
+    if status == "APPROVED":
+        derived = review.reapply_entity_state(db, change.entity_type, change.entity_id,
+                                              actor_email=user.email)
+
     _audit(db, user, "DECIDE_CATALOGUE_CHANGE", entity_type=change.entity_type,
            entity_id=change.entity_id, field=change.field_name, status=status,
            note=body.note or None)
     db.commit()
-    return {"id": change.id, "status": change.status, "decided_by": change.decided_by}
+    return {"id": change.id, "status": change.status, "decided_by": change.decided_by,
+            "entity_state": derived}
 
 
 @router.get("/verification/entity/{entity_type}/{entity_id}")

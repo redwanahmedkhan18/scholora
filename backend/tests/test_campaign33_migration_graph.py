@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 VERSIONS = Path(__file__).resolve().parent.parent / "alembic" / "versions"
-HEAD = "f1a2b3c4d5e6"
+HEAD = "a1b2c3d4e5f7"
 
 
 def _revisions() -> dict[str, str | None]:
@@ -51,6 +51,12 @@ def test_every_down_revision_exists_and_there_is_no_cycle():
         seen.add(current)
         current = graph.get(current)
     assert len(seen) == len(graph), (len(seen), len(graph))
+
+
+def test_the_campaign_68_addition_is_chained_onto_the_previous_head():
+    """Adding a migration moves the head by exactly one step; anything else is a mistake."""
+    graph = _revisions()
+    assert graph.get("a1b2c3d4e5f7") == "f1a2b3c4d5e6"
 
 
 def test_the_campaign_27_additions_are_chained_in_order():
