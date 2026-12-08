@@ -111,10 +111,11 @@ INTENTS = [
 #: It also has to be about the student's *standing*, not about where an application is filed: "Where
 #: can I apply for undergraduate admission at Nagoya University?" asks for a URL, and promoting it to
 #: an eligibility question removed the admissions links the student asked for (a real regression,
-#: caught by test_campaign20_admissions_levels).
+#: caught by test_campaign20_admissions_levels). The negative lookbehinds carry that case - "can I
+#: apply for MSc X" is a question about the student, "where/how can I apply" is not.
 _ASKS_OWN_ELIGIBILITY = re.compile(
     r"(?<!where )(?<!how )\b(am\s+i|do\s+i|can\s+i|will\s+i|would\s+i)\b[^.?!]{0,60}"
-    r"\b(eligib\w*|qualif\w*|get\s+in|be\s+admitted|meet\s+the\s+requirement\w*|"
+    r"\b(eligib\w*|qualif\w*|get\s+in|be\s+admitted|apply|meet\s+the\s+requirement\w*|"
     r"have\s+a\s+chance)\b", re.I)
 
 #: "Where is it / which campus" is a location question, not an eligibility one.

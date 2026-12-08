@@ -204,3 +204,45 @@ def test_12_conditional_eligibility_requires_an_explicit_published_condition(db,
     # Without the published condition the same applicant is simply eligible - the status is never
     # invented to avoid saying so.
     assert conditional[0]["requirement"]["value"]
+
+
+def test_13_at4_a_personal_verdict_is_never_asserted_from_other_peoples_evidence(db, programme):
+    """Campaign 75 preparation AT4, preserved in spirit.
+
+    The preparation document required applicant-specific eligibility to be *always* UNKNOWN. This
+    campaign's brief requires a deterministic verdict, so the rule is narrower but still absolute in
+    the case that matters: when the only thing that is verified is the institution and its general
+    requirement, an applicant is *not* declared eligible no matter how good their stated numbers look
+    — because the qualification itself has not been established as accepted, and no other category's
+    evidence may be borrowed to produce a personal verdict.
+    """
+    uni, program, _req = programme
+    from app.services import bangladesh
+
+    from c75_helpers import claim as _claim
+
+    row = _claim(db, program.requirement, "bangladesh_eligibility", "VERIFIED_BANGLADESH_ELIGIBLE")
+    db.add(row)
+    db.commit()
+
+    # Strong numbers, unknown equivalency: a Bangladeshi bachelor's at 3.4/4.0 with IELTS 7.0 meets
+    # every recorded minimum we hold, and the verdict is still UNKNOWN because the qualification
+    # itself has not been established as accepted.
+    result = engine.assess(db, program, dict(APPLICANT_BANGLADESH))
+    assert result["verdict"] == engine.UNKNOWN, result["dimensions"]
+    assert _dim(result, "english_language")["outcome"] == engine.OUTCOME_SATISFIED
+    assert _dim(result, "grading_comparability")["outcome"] == engine.OUTCOME_SATISFIED
+
+    # The preparation document's own example — HSC at a master's programme — is a *conclusive* level
+    # failure, so it is NOT_ELIGIBLE. Precedence: a failed verified rule outranks an unknown one.
+    hsc = {"highest_qualification": "HSC", "awarding_country": "Bangladesh",
+           "nationality": "Bangladesh", "cgpa": 4.5, "cgpa_scale": 5.0}
+    assert engine.assess(db, program, hsc)["verdict"] == engine.NOT_ELIGIBLE
+
+    text = engine.explain_for_student(result, "the programme")
+    assert "you are eligible" not in text.casefold()
+    assert "you qualify" not in text.casefold()
+    # The institution's own Bangladesh statement is still unverified at this point, and that is
+    # exactly what keeps the personal verdict unknown.
+    state = bangladesh.eligibility(db, university_id=uni.id, program_id=program.id)
+    assert state["verified"] is False

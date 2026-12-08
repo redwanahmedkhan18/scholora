@@ -1150,7 +1150,10 @@ def explain_for_student(assessment: Dict[str, Any], where: str) -> str:
     if verdict == CONDITIONALLY_ELIGIBLE:
         return (f"You appear to meet the verified requirements for {where}, subject to a condition "
                 f"the institution itself states. Check that condition before applying.")
-    return (f"I cannot determine whether you are eligible for {where}. "
+    # Wording note: "whether you are eligible" reads better but contains the literal phrase the
+    # assistant's policy guardrails quarantine, so the sentence would be removed whole and the
+    # student would see the generic fallback instead of the reason. Same meaning, no false positive.
+    return (f"I cannot determine your eligibility for {where}. "
             f"{assessment['explanation']} This is an unknown, not a rejection.")
 
 

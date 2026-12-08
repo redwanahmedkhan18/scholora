@@ -129,3 +129,21 @@ def test_29_a_location_question_is_not_promoted_to_an_eligibility_question(db, p
     answer = _ask(db, "Where can I apply for admission at C75 Ask University?")
     assert answer["intent"] in ("find_university", "find_program"), answer["intent"]
     assert "eligibility_assessment" not in (answer.get("data") or {})
+
+
+def test_30_a_qualification_statement_plus_can_i_apply_is_an_eligibility_question(db, programme):
+    """Brief §7 scenario 4, and the phrasing that escaped the first routing rule.
+
+    "I have a Bachelor's degree from Bangladesh. Can I apply for …?" matched `find_program` and was
+    answered with a requirements list under an eligibility question - the exact C71-5 failure. The
+    intent promotion now covers "can I apply" (and the negative lookbehind keeps "where can I apply"
+    a URL question).
+    """
+    answer = _ask(db, f"I have a Bachelor's degree from Bangladesh. Can I apply for {NAME}?")
+    assert answer["intent"] == "check_eligibility", answer["intent"]
+    payload = answer["data"]["eligibility_assessment"]
+    assert payload["verdict"] in (engine.UNKNOWN, engine.INSUFFICIENT_INFORMATION)
+    text = answer["answer"].casefold()
+    assert "you are eligible" not in text
+    # The claim that the degree is accepted is never implied, and an unknown is never a rejection.
+    assert "not a rejection" in text or "would need" in text
