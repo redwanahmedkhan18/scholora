@@ -216,6 +216,9 @@ def _claim_record(claim: Any) -> Dict[str, Any]:
         "source_type": getattr(claim, "source_type", None),
         "review_due_at": getattr(claim, "review_due_at", None),
         "academic_year": getattr(claim, "academic_year", None),
+        # Campaign 77: bind the reading to the reviewed passage, so a changed page is not usable.
+        "reviewed_evidence_hash": getattr(claim, "reviewed_evidence_hash", None),
+        "evidence_text_hash": getattr(claim, "evidence_text_hash", None),
     }
 
 

@@ -38,7 +38,10 @@ INTENTS = [
     ("admissions_cycle", ["admissions cycle", "admission cycle", "academic year", "cycle covers",
                           "which cycle", "what cycle", "cycle does", "cycle is", "cycle for",
                           "cycle", "admissions guide", "admission guide", "application guide",
-                          "guidebook", "application window", "applications open", "applications are open",
+                          "guidebook", "application window",
+                          # "applications open / are open" moved to application_availability in
+                          # Campaign 77: "are applications open?" is an availability question, while
+                          # "when does the application window close?" is still a cycle question.
                           "application opens", "applications close", "applications closed",
                           "closing date", "opening date", "deadline passed", "deadline still valid",
                           # A comparison is only a *cycle* comparison when it compares cycles,
@@ -56,6 +59,17 @@ INTENTS = [
     # university: it is a separate intent, answered separately, and never inferred from admission.
     ("visa", ["visa", "immigration", "student visa", "study permit", "residence permit", "cas number",
               "i-20", "i20", "brp", "embassy", "tier 4", "right to remain"]),
+    # Campaign 77. "Can I apply?" is an availability question with an eligibility question attached,
+    # and the two must not be merged: a paused route is not a rejection and an open route is not an
+    # offer. Placed before the resource intents so "can I still apply for X" is not answered with a
+    # programme list.
+    ("application_availability", ["can i still apply", "am i able to apply", "can i apply now",
+                                  "is it too late", "too late to apply", "still accepting",
+                                  "accepting applications", "applications open", "is it open",
+                                  "recruitment paused", "recruitment is paused", "is recruitment",
+                                  "should i apply now", "when can i apply", "can i submit",
+                                  "is the intake open", "intake open", "paused intakes",
+                                  "suspended intake", "campus paused"]),
     ("english_requirements", ["ielts", "toefl", "pte", "duolingo", "english language",
                              "english requirement", "english test", "band score",
                              "medium of instruction", "english proficiency"]),
@@ -120,6 +134,13 @@ _ASKS_OWN_ELIGIBILITY = re.compile(
 
 #: "Where is it / which campus" is a location question, not an eligibility one.
 _ASKED_WHERE = re.compile(r"\bwhere\b|\bcampus\b|\blocated\b|\bcity\b|\baddress\b", re.I)
+
+#: A "where/how do I apply" question is about the *route*, not the route's current state. Only a
+#: temporal or status cue makes an availability question out of one ("...apply now?", "...still
+#: apply?"). Used by ``detect_intent`` to keep Campaign 77's availability intent from capturing the
+#: admissions-page lookup that Campaign 20 established.
+_ASKS_WHEN_TO_APPLY = re.compile(
+    r"\b(now|still|currently|yet|too late|open|closed|paused|suspended)\b", re.I)
 #: Words that make a Bangladesh question an *acceptance* question.
 _ASKS_ACCEPTANCE = re.compile(r"\baccept|\beligib|\bqualif|\bentry\b|\bapply\b|\badmi|\brequir|"
                               r"\bhsc\b|\bssc\b|\brecogni", re.I)
@@ -218,8 +239,15 @@ def detect_intent(text: str) -> str:
     low = (text or "").lower()
     if _CYCLE_COMPARE.search(low):
         return "admissions_cycle"
+    # "Where/How can I apply for X" asks for the route (a URL), not whether the route is currently
+    # open. Campaign 77's availability intent must not swallow it, exactly as eligibility does not
+    # (see ``_ASKS_OWN_ELIGIBILITY``). A genuinely availability-flavoured question always carries a
+    # temporal cue, which ``_ASKS_WHEN_TO_APPLY`` requires here.
+    asks_where = _ASKED_WHERE.search(low) or low.startswith(("how ", "where "))
     for intent, keys in INTENTS:
         if _mentions(low, keys):
+            if intent == "application_availability" and asks_where and not _ASKS_WHEN_TO_APPLY.search(low):
+                continue
             return intent
     return "general"
 
@@ -772,6 +800,33 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
                 "disclaimer": None if data.get("admissions_cycles") else result.get("disclaimer"),
                 "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}
 
+    if intent == "application_availability":
+        # Campaign 77: availability and eligibility are returned as two separate readings. The
+        # student is told both, and neither is allowed to stand in for the other.
+        from app.services import availability as availability_service
+
+        uni = named or institution_for_question(db, question)
+        if uni is None:
+            return {"intent": intent,
+                    "answer": ("Tell me which institution you mean and I will check whether there is "
+                               "an application to make right now. Availability is recorded separately "
+                               "from your academic eligibility."),
+                    "data": {}, "citations": [], "grounded": False, "disclaimer": None,
+                    "scope": {"status": scope.status, "reason": None, "clarify_slot": "institution"}}
+        reading = availability_service.availability(
+            db, university_id=uni.id, applicant_country_iso2="BD")
+        answer = availability_service.answer_text(uni.name, reading)
+        cites: List[Dict[str, Any]] = []
+        evidence = reading.get("evidence") or {}
+        if evidence.get("source_url"):
+            cites.append({"label": f"{uni.name} - admissions availability", "url": evidence["source_url"],
+                          "verified_at": evidence.get("verified_at")})
+        data.update({"institution": {"name": uni.name, "slug": uni.slug},
+                     "availability": reading})
+        return {"intent": intent, "answer": answer, "data": data, "citations": cites[:5],
+                "grounded": bool(cites), "disclaimer": None,
+                "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}
+
     if intent == "check_eligibility" and bangladesh.question_is_bangladesh(question):
         # A Bangladesh qualification question is answered from its own recorded claim, never from
         # the general international admissions page (Campaign 24).
@@ -779,18 +834,18 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
         if uni is not None:
             state = bangladesh.summary(db, university_id=uni.id)
             text = bangladesh.answer_text(question, uni.name, state)
-            evidence: Dict[str, Any] = {
+            ban_evidence: Dict[str, Any] = {
                 "institution": {"name": uni.name, "slug": uni.slug,
                                 "source_url": uni.source_url, "verified": True}}
-            cites: List[Dict[str, Any]] = []
+            ban_cites: List[Dict[str, Any]] = []
             if state["verified"]:
-                evidence["bangladesh_eligibility"] = [state]
+                ban_evidence["bangladesh_eligibility"] = [state]
                 if state.get("source_url"):
-                    cites.append({"label": f"{uni.name} - Bangladesh eligibility statement",
-                                  "url": state["source_url"],
-                                  "verified_at": state.get("verified_at")})
+                    ban_cites.append({"label": f"{uni.name} - Bangladesh eligibility statement",
+                                      "url": state["source_url"],
+                                      "verified_at": state.get("verified_at")})
             for override in state.get("programme_overrides") or []:
-                evidence.setdefault("bangladesh_eligibility", []).append(override)
+                ban_evidence.setdefault("bangladesh_eligibility", []).append(override)
             # A published nationality-scoped condition is a separate, reviewed fact: it does not make
             # anybody "eligible", but it is exactly what a Bangladeshi applicant needs to know, and
             # leaving it out while saying "nothing is verified" would hide the one thing we do hold.
@@ -798,13 +853,14 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
 
             conditions = constraints_service.summary_for_students(db, uni.id)
             if conditions["answerable"]:
-                evidence["admission_constraints"] = conditions
+                ban_evidence["admission_constraints"] = conditions
                 text = f"{text} One published condition does apply: {'; '.join(conditions['lines'])}."
-                cites += [{"label": f"{uni.name} - published admission conditions",
-                           "url": item.get("source_url"),
-                           "verified_at": item.get("verified_at")}
-                          for item in conditions["nationality"] if item.get("source_url")]
-            return {"intent": intent, "answer": text, "data": evidence, "citations": cites[:5],
+                ban_cites += [{"label": f"{uni.name} - published admission conditions",
+                               "url": item.get("source_url"),
+                               "verified_at": item.get("verified_at")}
+                              for item in conditions["nationality"] if item.get("source_url")]
+            return {"intent": intent, "answer": text, "data": ban_evidence,
+                    "citations": ban_cites[:5],
                     "grounded": bool(state["verified"] or conditions["answerable"]),
                     "disclaimer": None,
                     "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}

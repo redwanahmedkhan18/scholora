@@ -363,6 +363,103 @@ const STATE_TONE: Dict = {
   NO_REGISTER: "bg-slate-100 text-slate-600",
 };
 
+/** Days until a claim's review is due; negative means overdue. Null when no date is recorded. */
+function daysUntil(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const due = Date.parse(String(iso));
+  if (Number.isNaN(due)) return null;
+  return Math.round((due - Date.now()) / 86_400_000);
+}
+
+function FreshnessBadge({ due }: { due: string | null | undefined }) {
+  const days = daysUntil(due);
+  if (days === null) {
+    return <span className="rounded bg-slate-100 px-1 py-0.5 text-[9px] font-bold text-slate-600">no review date</span>;
+  }
+  if (days < 0) {
+    return (
+      <span className="rounded bg-rose-100 px-1 py-0.5 text-[9px] font-bold text-rose-800">
+        overdue {-days}d
+      </span>
+    );
+  }
+  if (days <= 30) {
+    return (
+      <span className="rounded bg-amber-100 px-1 py-0.5 text-[9px] font-bold text-amber-900">
+        due in {days}d
+      </span>
+    );
+  }
+  return <span className="rounded bg-emerald-100 px-1 py-0.5 text-[9px] font-bold text-emerald-800">fresh</span>;
+}
+
+/**
+ * The exact passage a reviewer is deciding on, kept inside the row (Campaign 77).
+ *
+ * A source URL alone asks a reviewer to trust that the page still says what it said when it was
+ * captured. This shows the captured sentence, where on the page it sat, and the fingerprint of the
+ * text - so an approval is visibly a decision about *these words*, and the fingerprint can be compared
+ * with the claim's current capture. When nothing was captured the panel says so rather than implying
+ * the value was read.
+ */
+function EvidenceDetail({ r }: { r: Dict }) {
+  const excerpt = r.evidence_excerpt ? String(r.evidence_excerpt) : "";
+  const hasAny = Boolean(
+    excerpt || r.evidence_location || r.evidence_text_hash || r.evidence_scope || r.evidence_status,
+  );
+  if (!hasAny) {
+    return (
+      <p className="mt-1 max-w-[18rem] rounded bg-amber-50 px-1.5 py-1 text-[10px] leading-snug text-amber-900">
+        No passage was captured for this claim. Read the source before approving — a URL is not a sentence.
+      </p>
+    );
+  }
+  return (
+    <details className="mt-1 max-w-[20rem] rounded bg-slate-50 p-1.5 text-[10px] leading-snug text-slate-700">
+      <summary className="cursor-pointer font-semibold text-slate-800">Evidence passage &amp; fingerprint</summary>
+      {excerpt ? (
+        <blockquote className="mt-1 border-l-2 border-brand-400 bg-white py-0.5 pl-2 italic text-slate-800">
+          “{excerpt}”
+        </blockquote>
+      ) : (
+        <p className="mt-1 text-rose-700">Passage not captured for this claim.</p>
+      )}
+      <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5">
+        {r.evidence_location && (
+          <>
+            <dt className="text-slate-500">Heading trail</dt>
+            <dd className="text-slate-700">{String(r.evidence_location)}</dd>
+          </>
+        )}
+        {r.evidence_scope && (
+          <>
+            <dt className="text-slate-500">Section scope</dt>
+            <dd className="text-slate-700">{String(r.evidence_scope)}</dd>
+          </>
+        )}
+        {r.evidence_status && (
+          <>
+            <dt className="text-slate-500">Capture</dt>
+            <dd className="text-slate-700">{String(r.evidence_status)}</dd>
+          </>
+        )}
+        {r.evidence_text_hash && (
+          <>
+            <dt className="text-slate-500">Fingerprint</dt>
+            <dd className="font-mono text-[9px] text-slate-600">{String(r.evidence_text_hash).slice(0, 16)}…</dd>
+          </>
+        )}
+        {r.evidence_captured_at && (
+          <>
+            <dt className="text-slate-500">Captured</dt>
+            <dd className="text-slate-700">{String(r.evidence_captured_at).slice(0, 10)}</dd>
+          </>
+        )}
+      </dl>
+    </details>
+  );
+}
+
 function VerificationQueue() {
   const [filter, setFilter] = useState("");
   const path = `/verification/queue${filter ? `?status=${filter}` : ""}`;
@@ -511,6 +608,15 @@ function VerificationQueue() {
                           was {String(r.conflict_with.previous_value).slice(0, 30)} (from {r.conflict_with.previous_source ?? "?"})
                         </p>
                       )}
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        <FreshnessBadge due={r.review_due_at} />
+                        {r.evidence_scope && (
+                          <span className="rounded bg-sky-100 px-1 py-0.5 text-[9px] font-bold text-sky-800">
+                            scope: {String(r.evidence_scope)}
+                          </span>
+                        )}
+                      </div>
+                      <EvidenceDetail r={r} />
                     </td>
                     <td>
                       <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${STATUS_TONE[r.status] ?? ""}`}>{r.status}</span>

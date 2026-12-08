@@ -15,6 +15,7 @@ import {
 } from "@/lib/eligibility";
 import { setProfileToken, syncShortlist } from "@/lib/portal";
 import { storedUtm, track } from "@/lib/track";
+import { AvailabilityCard } from "@/components/availability";
 
 type Dict = Record<string, any>;
 
@@ -402,6 +403,14 @@ function Results({ result, eligibility, scholarships, brochure, leadSent, portal
       {eligibility?.assessment && (
         <EligibilityCard assessment={eligibility.assessment as EligibilityAssessment}
           programName={eligibility.program?.name} />
+      )}
+
+      {/* Availability is reported beside the assessment, never inside it: a paused route is not a
+          failed assessment, and an open route is not a passed one (Campaign 77). */}
+      {eligibility?.availability && (
+        <div className="space-y-3">
+          <AvailabilityCard reading={eligibility.availability} compact />
+        </div>
       )}
 
       {eligibility?.eligibility && (

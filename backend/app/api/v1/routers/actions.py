@@ -256,6 +256,7 @@ def check_eligibility(body: EligibilityIn, db: Session = Depends(get_db)):
     evidence-aware decision: it names what is verified, what failed and what is simply unknown - and
     it is the only field allowed to carry a verdict. Nothing here persists anything.
     """
+    from app.services import availability as availability_service
     from app.services import eligibility_assessment as assessment_engine
 
     p = _resolve_program(db, body.program_id, body.program_slug)
@@ -263,10 +264,17 @@ def check_eligibility(body: EligibilityIn, db: Session = Depends(get_db)):
     result = evaluate(student, p, p.requirement)
     cost = costing.estimate(p, student.get("budget_per_year"), student.get("budget_currency", "USD"))
     assessment = assessment_engine.assess(db, p, student)
+    # Whether there is an application to make is a different question from whether it would succeed
+    # (Campaign 77). It is returned beside the assessment and never folded into its verdict: a paused
+    # route is not a rejection, and an open route is not an offer.
+    availability = availability_service.availability(
+        db, university_id=p.university_id, programme_id=p.id,
+        applicant_country_iso2=(body.profile.awarding_country or "BD").upper() or None)
     return {
         "program": S.program(p, full=True),
         "eligibility": result,
         "assessment": assessment,
+        "availability": availability,
         "cost": cost,
     }
 

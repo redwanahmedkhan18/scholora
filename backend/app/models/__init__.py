@@ -28,6 +28,7 @@ from app.models.crm import (  # noqa: F401
     ApplicationStatusHistory,
     Appointment,
     AuditLog,
+    AutomationRun,
     Brochure,
     DataVerification,
     Document,

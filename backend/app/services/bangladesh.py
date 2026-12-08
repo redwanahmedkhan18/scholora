@@ -122,6 +122,9 @@ def _claim_evidence_status(row: DataVerification) -> str:
         "source_url": row.source_url,
         "source_type": row.source_type,
         "review_due_at": row.review_due_at,
+        # Campaign 77: the approval is bound to the reviewed passage; a changed page must be re-read.
+        "reviewed_evidence_hash": getattr(row, "reviewed_evidence_hash", None),
+        "evidence_text_hash": getattr(row, "evidence_text_hash", None),
     }
     decision = policy.evaluate(record)
     if decision.usable:

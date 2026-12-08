@@ -26,6 +26,33 @@ BACKEND = Path(__file__).resolve().parent.parent
 PRODUCTION_SHAPED = "postgresql+psycopg://user:pw@aws-1-ap-south-1.pooler.supabase.com:5432/postgres"
 
 
+def _alembic_head() -> str:
+    """The single current Alembic head, read from the versions directory.
+
+    Computed rather than hard-coded so a later campaign that moves the head does not silently turn
+    an isolation test into a revision-pinning test: what this module checks is that the isolated
+    target reaches the one real head and that Campaign 76's tables are present.
+    """
+    import re
+
+    versions = BACKEND / "alembic" / "versions"
+    graph: dict[str, list[str]] = {}
+    for path in versions.glob("*.py"):
+        text = path.read_text()
+        rev = re.search(r'^revision\s*=\s*["\'](\w+)["\']', text, re.M)
+        down = re.search(r'^down_revision\s*=\s*(.+)$', text, re.M)
+        if not rev:
+            continue
+        graph[rev.group(1)] = re.findall(r'["\'](\w+)["\']', down.group(1)) if down else []
+    parents = {p for parents in graph.values() for p in parents}
+    heads = [r for r in graph if r not in parents]
+    assert len(heads) == 1, f"expected exactly one alembic head, found {heads}"
+    return heads[0]
+
+
+HEAD_REVISION = _alembic_head()
+
+
 @pytest.fixture()
 def isolated_env(monkeypatch):
     """A clean isolation environment; every test that uses it opts in explicitly."""
@@ -159,7 +186,10 @@ def test_43_alembic_upgrade_and_downgrade_run_on_the_isolated_target(tmp_path):
         versions = [row[0] for row in conn.execute("select version_num from alembic_version")]
         tables = {row[0] for row in conn.execute(
             "select name from sqlite_master where type='table'")}
-    assert versions == ["c3d4e5f6a7b8"]
+    # The head has advanced past Campaign 76's migration (Campaign 77 adds reviewed_evidence_hash),
+    # so assert the *current* head rather than a frozen revision: the campaign-76 tables must still
+    # exist, and the isolated target must still reach exactly one head.
+    assert versions == [HEAD_REVISION]
     assert {"eligibility_assessments", "eligibility_assessment_items"} <= tables
 
     down = subprocess.run([*base, "downgrade", "a1b2c3d4e5f7"], cwd=str(BACKEND), env=env,
