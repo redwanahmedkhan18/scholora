@@ -268,3 +268,26 @@ def test_batch_query_agrees_with_the_inspector_loop(db, monkeypatch):
     expected = _reference_drift(db, schema)
     assert sorted(got["missing_tables"]) == sorted(expected["missing_tables"])
     assert sorted(got["missing_columns"]) == sorted(expected["missing_columns"])
+
+
+def test_the_batch_query_fails_closed_if_introspection_errors(db, monkeypatch):
+    """If the single PostgreSQL columns query fails, readiness must report not-ok (fail closed),
+    never a false 'ok' — the same discipline the per-table loop had."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    real_execute = type(db).execute
+
+    def flaky(self, statement, *a, **k):
+        # Let the table-name probe and non-introspection statements through; blow up only on the
+        # information_schema.columns batch query the optimisation introduced.
+        if "information_schema.columns" in str(statement):
+            raise SQLAlchemyError("permission denied for information_schema")
+        return real_execute(self, statement, *a, **k)
+
+    if db.get_bind().dialect.name != "postgresql":
+        pytest.skip("the batch-query path only runs on PostgreSQL")
+    monkeypatch.setattr(diagnostics, "REQUIRED_SCHEMA", {"countries": ["id", "iso_code"]})
+    monkeypatch.setattr(type(db), "execute", flaky, raising=False)
+    result = diagnostics.required_schema_drift(db, use_cache=False)
+    assert result["ok"] is False
+    assert result["error"] == "SQLAlchemyError"
