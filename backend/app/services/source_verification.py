@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -58,7 +59,87 @@ def _classify(status: int) -> tuple[str, str]:
 
 _TIMEOUT_SECONDS = 12.0
 _CONNECT_TIMEOUT_SECONDS = 6.0
-_SAFETY_CODES_UNREACHABLE = {"DNS_ERROR", "NETWORK_ERROR", "TIMEOUT"}
+_SAFETY_CODES_UNREACHABLE = {"DNS_ERROR", "NETWORK_ERROR", "TIMEOUT", "TLS_ERROR",
+                            "CONNECTION_REFUSED"}
+
+# --------------------------------------------------------------- failure categories
+#: The machine-readable reason a check ended the way it did, recorded as a prefix in
+#: ``SourceCheck.note``. ``state`` answers "may we trust this citation?" and stays the coarse
+#: three-way vocabulary the model documents; the category answers "what exactly happened?", which
+#: is what an operator needs to fix a fetch without condemning a good citation.
+#:
+#: The distinction that matters: ``UNREACHABLE`` means *our access* failed and says nothing about
+#: the page, while ``RESERVED_PLACEHOLDER`` says the citation itself cannot ever resolve. Before
+#: this, a documentation placeholder and a production egress failure both read "could not check:
+#: DNS_ERROR", and the operator had no way to tell which of the two they were looking at.
+SUCCESS = "SUCCESS"
+DNS_FAILURE = "DNS_FAILURE"
+CONNECTION_TIMEOUT = "CONNECTION_TIMEOUT"
+CONNECTION_REFUSED = "CONNECTION_REFUSED"
+TLS_ERROR = "TLS_ERROR"
+HTTP_ERROR = "HTTP_ERROR"
+REDIRECT_ERROR = "REDIRECT_ERROR"
+NETWORK_ERROR = "NETWORK_ERROR"
+CONTENT_EXTRACTION_ERROR = "CONTENT_EXTRACTION_ERROR"
+INVALID_URL = "INVALID_URL"
+RESERVED_PLACEHOLDER = "RESERVED_PLACEHOLDER"
+
+CATEGORIES = (SUCCESS, DNS_FAILURE, CONNECTION_TIMEOUT, CONNECTION_REFUSED, TLS_ERROR,
+              HTTP_ERROR, REDIRECT_ERROR, NETWORK_ERROR, CONTENT_EXTRACTION_ERROR,
+              INVALID_URL, RESERVED_PLACEHOLDER)
+
+#: ``net_guard`` error code -> category.
+_CODE_TO_CATEGORY = {
+    "DNS_ERROR": DNS_FAILURE,
+    "TIMEOUT": CONNECTION_TIMEOUT,
+    "CONNECTION_REFUSED": CONNECTION_REFUSED,
+    "TLS_ERROR": TLS_ERROR,
+    "NETWORK_ERROR": NETWORK_ERROR,
+    "UNSAFE_REDIRECT": REDIRECT_ERROR,
+    "REDIRECT_LIMIT": REDIRECT_ERROR,
+    "INVALID_URL": INVALID_URL,
+    "UNSUPPORTED_SCHEME": INVALID_URL,
+    "INVALID_PORT": INVALID_URL,
+    "DISALLOWED_PORT": INVALID_URL,
+    "CREDENTIALS_IN_URL": INVALID_URL,
+    "BLOCKED_HOST": INVALID_URL,
+    "PRIVATE_ADDRESS": INVALID_URL,
+    "INVALID_METHOD": INVALID_URL,
+    # Our own read limits, not the network's fault: the page answered and we declined to read it
+    # in full. Calling this NETWORK_ERROR sent an operator to check connectivity for a 200.
+    "RESPONSE_TOO_LARGE": CONTENT_EXTRACTION_ERROR,
+    "CONTENT_TYPE": CONTENT_EXTRACTION_ERROR,
+}
+
+#: Hosts reserved for documentation and testing (RFC 2606/6761). A citation pointing at one of
+#: these is bad *data*, not a network problem: it can never resolve, anywhere, for anybody.
+_RESERVED_HOSTS = frozenset({"example.com", "example.net", "example.org", "example.edu",
+                             "localhost", "test", "invalid"})
+_RESERVED_SUFFIXES = (".example", ".example.com", ".example.net", ".example.org",
+                      ".test", ".invalid", ".localhost")
+
+
+def is_reserved_placeholder(url: str) -> bool:
+    """Whether ``url`` points at a documentation/test domain that can never resolve."""
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return host in _RESERVED_HOSTS or host.endswith(_RESERVED_SUFFIXES)
+
+
+def category_for(state: str, note: Optional[str] = None) -> str:
+    """The category recorded on a check row, or the one implied by its state.
+
+    Older rows predate the prefix, so the state is the fallback instead of inventing precision.
+    """
+    text = (note or "").strip()
+    head = text.split(":", 1)[0].strip().upper()
+    if head in CATEGORIES:
+        return head
+    return SUCCESS if state == OK else NETWORK_ERROR
 
 
 # --------------------------------------------------------------------- checking
@@ -76,6 +157,15 @@ def check_url(url: str, client: Optional[object] = None) -> Dict[str, Any]:
     """
     _ = client
     try:
+        if is_reserved_placeholder(url):
+            host = (urlsplit(url).hostname or "").lower()
+            # Worded as "could not check" on purpose: nothing was fetched, and callers already
+            # rely on that phrase to mean "this says nothing about the page". The category prefix
+            # adds *why* - a reserved documentation domain is bad data, not a network fault.
+            return {"state": UNREACHABLE, "http_status": None, "final_url": None,
+                    "note": (f"{RESERVED_PLACEHOLDER}: could not check: {host} is reserved for "
+                             f"documentation (RFC 2606); this citation is a placeholder, not a "
+                             f"live source")[:300]}
         response = net_guard.fetch(
             url, method="HEAD", timeout=_TIMEOUT_SECONDS,
             connect_timeout=_CONNECT_TIMEOUT_SECONDS, max_bytes=4096,
@@ -88,21 +178,30 @@ def check_url(url: str, client: Optional[object] = None) -> Dict[str, Any]:
 
         status = response.status_code
         state, note = _classify(status)
-        result = {"state": state, "http_status": status,
-                  "final_url": response.url[:600], "note": note}
+        # ``note`` may be empty for a clean 2xx, so build the prefix from the category rather
+        # than assuming the human text exists.
+        category = HTTP_ERROR if status >= 400 else SUCCESS
+        note_text = f"{category}: {note}".strip() if note else ""
         if response.url.rstrip("/") != url.rstrip("/"):
-            result["note"] = (note + "; redirected").strip("; ")
-        return result
+            note_text = (note_text + "; redirected").strip("; ")
+        return {"state": state, "http_status": status,
+                "final_url": response.url[:600], "note": note_text[:300]}
 
     except net_guard.UrlSafetyError as exc:
+        category = _CODE_TO_CATEGORY.get(exc.code, NETWORK_ERROR)
+        # ``exc.detail`` is a exception *class name* (never a URL, body or header), and keeping it
+        # is what turns "NETWORK_ERROR" into "TLS_ERROR (SSLCertVerificationError)" for whoever
+        # reads the next failure.
+        detail = f" ({exc.detail})" if getattr(exc, "detail", "") else ""
         if exc.code in _SAFETY_CODES_UNREACHABLE:
             return {"state": UNREACHABLE, "http_status": None, "final_url": None,
-                    "note": f"could not check: {exc.code}"[:300]}
+                    "note": f"{category}: could not check: {exc.code}{detail}"[:300]}
         return {"state": BLOCKED, "http_status": None, "final_url": None,
-                "note": f"blocked by URL safety policy: {exc.code}; check it by hand"[:300]}
+                "note": (f"{category}: blocked by URL safety policy: {exc.code}{detail}; "
+                         f"check it by hand")[:300]}
     except Exception as exc:                                            # noqa: BLE001
         return {"state": UNREACHABLE, "http_status": None, "final_url": None,
-                "note": f"could not check: {type(exc).__name__}"[:300]}
+                "note": f"{NETWORK_ERROR}: could not check: {type(exc).__name__}"[:300]}
 
 
 def sweep(db: Session, limit: int = 100, only_unchecked: bool = False) -> Dict[str, Any]:
