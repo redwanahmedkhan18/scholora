@@ -18,7 +18,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -186,13 +186,38 @@ def required_schema_drift(db: Session, *, use_cache: bool = True) -> Dict[str, A
     }
     try:
         bound_probe(db)
-        inspector = inspect(db.get_bind())
+        conn = db.get_bind()
+        dialect = getattr(getattr(conn, "dialect", None), "name", "")
+        inspector = inspect(conn)
         present = set(inspector.get_table_names())
+
+        # On PostgreSQL (production) reading one table's columns is a round trip to the remote
+        # pooler; doing that per required table is ~28 round trips and dominated the readiness
+        # schema check (~2 s here, ~20 s on a cold pool). Fetch every required table's columns in
+        # a single query instead. The table-presence set still comes from the inspector so the
+        # two outcomes (missing table vs missing column) stay exactly as before. SQLite and any
+        # other dialect keep the portable inspector loop: only PostgreSQL gets the batch query.
+        have_by_table: Dict[str, set] = {}
+        if dialect == "postgresql":
+            wanted = [t for t in REQUIRED_SCHEMA if t in present]
+            if wanted:
+                schema = getattr(inspector, "default_schema_name", None) or "public"
+                rows = db.execute(
+                    text("SELECT table_name, column_name FROM information_schema.columns "
+                         "WHERE table_schema = :schema AND table_name = ANY(:names)"),
+                    {"schema": schema, "names": wanted},
+                ).all()
+                for tname, cname in rows:
+                    have_by_table.setdefault(tname, set()).add(cname)
+
         for table, columns in REQUIRED_SCHEMA.items():
             if table not in present:
                 result["missing_tables"].append(table)
                 continue
-            have = {c["name"] for c in inspector.get_columns(table)}
+            if dialect == "postgresql":
+                have = have_by_table.get(table, set())
+            else:
+                have = {c["name"] for c in inspector.get_columns(table)}
             for column in columns:
                 if column not in have:
                     result["missing_columns"].append(f"{table}.{column}")

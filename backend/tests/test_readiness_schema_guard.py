@@ -205,3 +205,66 @@ def test_the_schema_error_still_logs_sanitized_detail(client, monkeypatch, caplo
     logs = "\n".join(r.getMessage() for r in caplog.records)
     assert "sitemap_data database failure" in logs
     assert "leaky-secret" not in logs and "postgresql://" not in logs
+
+
+# --------------------------------------------------- batch column query (Campaign 81 optimisation)
+#
+# On PostgreSQL the required-column lookup is one `information_schema.columns` query instead of
+# one `get_columns()` round trip per table (~28 trips over the remote pooler). These pin that the
+# batch path preserves the exact outcomes of the inspector loop it replaces. They run against the
+# shared `db` fixture, so under the PostgreSQL suite they exercise the batch branch directly and
+# under SQLite they check the portable fallback still agrees.
+
+def _reference_drift(session, schema):
+    """The historical per-table inspector algorithm, recomputed for comparison."""
+    from sqlalchemy import inspect as _inspect
+
+    inspector = _inspect(session.get_bind())
+    present = set(inspector.get_table_names())
+    missing_tables, missing_columns = [], []
+    for table, columns in schema.items():
+        if table not in present:
+            missing_tables.append(table)
+            continue
+        have = {c["name"] for c in inspector.get_columns(table)}
+        for column in columns:
+            if column not in have:
+                missing_columns.append(f"{table}.{column}")
+    return {"missing_tables": missing_tables, "missing_columns": missing_columns}
+
+
+def test_batch_query_finds_present_columns(db, monkeypatch):
+    monkeypatch.setattr(diagnostics, "REQUIRED_SCHEMA", {"countries": ["id", "iso_code"], "universities": ["id"]})
+    result = diagnostics.required_schema_drift(db, use_cache=False)
+    assert result["ok"] is True, result
+    assert result["missing_tables"] == [] and result["missing_columns"] == []
+
+
+def test_batch_query_detects_a_missing_column(db, monkeypatch):
+    monkeypatch.setattr(diagnostics, "REQUIRED_SCHEMA", {"countries": ["id", "definitely_not_a_column"]})
+    result = diagnostics.required_schema_drift(db, use_cache=False)
+    assert result["ok"] is False
+    assert "countries.definitely_not_a_column" in result["missing_columns"]
+    assert result["missing_tables"] == [], "the table exists; only the column is missing"
+
+
+def test_batch_query_detects_a_missing_table(db, monkeypatch):
+    monkeypatch.setattr(diagnostics, "REQUIRED_SCHEMA", {"zzz_absent_table_xyz": ["id"]})
+    result = diagnostics.required_schema_drift(db, use_cache=False)
+    assert result["ok"] is False
+    assert "zzz_absent_table_xyz" in result["missing_tables"]
+    assert result["missing_columns"] == []
+
+
+def test_batch_query_agrees_with_the_inspector_loop(db, monkeypatch):
+    """Parity: the single-query path must return exactly what the per-table loop would."""
+    schema = {
+        "countries": ["id", "iso_code", "name", "definitely_not_a_column"],
+        "universities": ["id", "country_id"],
+        "zzz_absent_table_xyz": ["id"],
+    }
+    monkeypatch.setattr(diagnostics, "REQUIRED_SCHEMA", schema)
+    got = diagnostics.required_schema_drift(db, use_cache=False)
+    expected = _reference_drift(db, schema)
+    assert sorted(got["missing_tables"]) == sorted(expected["missing_tables"])
+    assert sorted(got["missing_columns"]) == sorted(expected["missing_columns"])
