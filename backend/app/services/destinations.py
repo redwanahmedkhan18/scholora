@@ -60,6 +60,50 @@ APPROVED_REGIONS: List[tuple[str, str, str, str, str]] = [
     ("GB-SCT", "Scotland", "GB", "Europe", "\U0001F3F4\U000E0067\U000E0062\U000E0073\U000E0063\U000E0074\U000E007F"),
 ]
 
+#: Destinations that exist in the catalogue but are **not** one of the seventeen product scopes.
+#:
+#: Italy is seeded (so an existing row and any editorial content are preserved and its URLs keep
+#: working) but it is not a product destination: it has no institutions and appears nowhere in the
+#: seventeen-scope list the product promises. It is named here so that absence is a *statement*, not
+#: an oversight, and so the coverage denominator can never silently become eighteen. Adding it as a
+#: real destination is a product decision, not a data side effect.
+OUT_OF_SCOPE_DESTINATIONS: frozenset[str] = frozenset({"IT"})
+
+#: The canonical **seventeen** product destination scopes, in the order a student sees them. This is
+#: the authoritative list every denominator is measured against (Campaign 78 reconciled it: the
+#: Campaign 77 dashboard counted eighteen because it summed the seventeen sovereign rows - which
+#: include the out-of-scope Italy row - plus the Scotland region).
+#:
+#: Each entry is ``(iso, name, region_grouping, kind)`` where ``kind`` is ``COUNTRY`` or ``REGION``.
+#: Scotland is a **region of the United Kingdom (GB-SCT)**, not an eighteenth country: it is a scope
+#: in its own right (a student choosing Scotland is choosing a distinct study region) but its
+#: institutions are UK institutions, so coverage must never sum Scotland *and* the UK as if they were
+#: disjoint institution buckets. ``coverage.py`` counts a scope as covered (0/1) and computes distinct
+#: institution totals separately, so Scotland appears once in each relevant bucket without double
+#: counting a university.
+CANONICAL_SCOPES: List[tuple[str, str, str, str]] = [
+    ("US", "United States", "North America", "COUNTRY"),
+    ("GB", "United Kingdom", "Europe", "COUNTRY"),
+    ("CA", "Canada", "North America", "COUNTRY"),
+    ("IE", "Ireland", "Europe", "COUNTRY"),
+    ("GB-SCT", "Scotland", "Europe", "REGION"),
+    ("AU", "Australia", "Oceania", "COUNTRY"),
+    ("NZ", "New Zealand", "Oceania", "COUNTRY"),
+    ("HU", "Hungary", "Europe", "COUNTRY"),
+    ("ES", "Spain", "Europe", "COUNTRY"),
+    ("DE", "Germany", "Europe", "COUNTRY"),
+    ("SA", "Saudi Arabia", "Middle East", "COUNTRY"),
+    ("JP", "Japan", "Asia", "COUNTRY"),
+    ("KR", "South Korea", "Asia", "COUNTRY"),
+    ("CY", "Cyprus", "Europe", "COUNTRY"),
+    ("AE", "United Arab Emirates", "Middle East", "COUNTRY"),
+    ("MY", "Malaysia", "Asia", "COUNTRY"),
+    ("FI", "Finland", "Europe", "COUNTRY"),
+]
+
+#: The region -> parent country link for REGION scopes above.
+SCOPE_PARENT: Dict[str, str] = {"GB-SCT": "GB"}
+
 #: Words a student actually types. Longest first, so "south korea" wins over "korea".
 ALIASES: Dict[str, str] = {
     "usa": "US", "u.s.": "US", "u.s.a.": "US", "us": "US", "america": "US",

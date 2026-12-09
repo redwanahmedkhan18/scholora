@@ -130,6 +130,14 @@ REQUIRED_SCHEMA: Dict[str, tuple[str, ...]] = {
     "university_aliases": ("id", "university_id", "name_normalized"),
     "admission_constraints": ("id", "verification_id", "entity_type", "entity_id",
                               "constraint_kind"),
+    # ---- Campaign 75: persisted eligibility assessments ---------------------------
+    # The release reads these on the assessment routes. The 2026-12-01 incident was a release
+    # reading a table the readiness guard had never heard of, so a table added by code is added
+    # here in the same commit as the migration that creates it.
+    "eligibility_assessments": ("id", "public_token", "program_id", "verdict",
+                               "evidence_fingerprint", "computed_at"),
+    "eligibility_assessment_items": ("id", "assessment_id", "dimension_key", "evidence_status",
+                                    "outcome"),
     # ---- assistant --------------------------------------------------------------
     "assistant_sessions": ("id", "context_json"),
     "assistant_conversations": ("id", "session_ref_id"),

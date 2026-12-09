@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from app.models.crm import DataVerification
 from app.models.cycle import (
     CYCLE_HISTORICAL,
+    CYCLE_PAUSED,
     META_CANDIDATE,
     META_REJECTED,
     META_VERIFIED,
@@ -124,7 +125,7 @@ def approve(db: Session, cycle_id: int, *, actor_email: str, note: str = "",
             application_opens: Optional[date] = None, application_closes: Optional[date] = None,
             cycle_starts: Optional[date] = None, cycle_ends: Optional[date] = None,
             published_on: Optional[date] = None, historical: bool = False,
-            expected_status: Optional[str] = None) -> Dict[str, Any]:
+            paused: bool = False, expected_status: Optional[str] = None) -> Dict[str, Any]:
     """Approve one cycle, optionally correcting the reading. The approval is attributed."""
     row = _load(db, cycle_id)
     if expected_status and row.status != expected_status.upper():
@@ -168,7 +169,13 @@ def approve(db: Session, cycle_id: int, *, actor_email: str, note: str = "",
         if value is not None:
             setattr(row, field, value)
 
-    if historical:
+    if historical and paused:
+        raise CycleReviewError("a cycle cannot be both historical and paused", 400)
+    if paused:
+        # The reviewer read the institution's own sentence. A pause is a statement, not a date
+        # calculation, so it is never derived and never inferred by the monitor.
+        row.lifecycle = CYCLE_PAUSED
+    elif historical:
         row.lifecycle = CYCLE_HISTORICAL
     else:
         row.lifecycle = cycles_mod.lifecycle_from_dates(

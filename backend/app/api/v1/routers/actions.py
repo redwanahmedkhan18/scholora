@@ -70,6 +70,11 @@ class ProfileIn(BaseModel):
     cgpa: Optional[float] = None
     cgpa_scale: Optional[float] = 4.0
     graduation_year: Optional[int] = None
+    #: Campaign 75. A three-year and a four-year bachelor's are not interchangeable, and "where was
+    #: it awarded" decides whether a Bangladesh-specific equivalency rule applies at all. Both are
+    #: optional because an unstated value must stay unknown rather than defaulting to Bangladesh.
+    qualification_duration_years: Optional[float] = None
+    awarding_country: Optional[str] = None
     study_gap_years: Optional[float] = 0
     backlogs: Optional[int] = 0
     completed_subjects: List[str] = Field(default_factory=list)
@@ -244,11 +249,34 @@ def _resolve_program(db: Session, program_id: Optional[int], slug: Optional[str]
 # ------------------------------------------------------------------ endpoints
 @router.post("/eligibility/check")
 def check_eligibility(body: EligibilityIn, db: Session = Depends(get_db)):
+    """Two answers, and the difference between them is the point (Campaign 75).
+
+    ``eligibility`` is the long-standing per-criterion comparison against recorded minimums, kept
+    unchanged for the matching engine and the brochure. ``assessment`` is the deterministic,
+    evidence-aware decision: it names what is verified, what failed and what is simply unknown - and
+    it is the only field allowed to carry a verdict. Nothing here persists anything.
+    """
+    from app.services import availability as availability_service
+    from app.services import eligibility_assessment as assessment_engine
+
     p = _resolve_program(db, body.program_id, body.program_slug)
     student = body.profile.model_dump()
     result = evaluate(student, p, p.requirement)
     cost = costing.estimate(p, student.get("budget_per_year"), student.get("budget_currency", "USD"))
-    return {"program": S.program(p, full=True), "eligibility": result, "cost": cost}
+    assessment = assessment_engine.assess(db, p, student)
+    # Whether there is an application to make is a different question from whether it would succeed
+    # (Campaign 77). It is returned beside the assessment and never folded into its verdict: a paused
+    # route is not a rejection, and an open route is not an offer.
+    availability = availability_service.availability(
+        db, university_id=p.university_id, programme_id=p.id,
+        applicant_country_iso2=(body.profile.awarding_country or "BD").upper() or None)
+    return {
+        "program": S.program(p, full=True),
+        "eligibility": result,
+        "assessment": assessment,
+        "availability": availability,
+        "cost": cost,
+    }
 
 
 _EMPTY_MATCH_STATS = {"total": 0, "within_budget": 0, "academic_ok": 0, "with_scholarship": 0,

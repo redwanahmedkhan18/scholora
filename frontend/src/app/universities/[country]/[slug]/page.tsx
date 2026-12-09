@@ -15,6 +15,7 @@ import {
   previousCycles,
 } from "@/lib/admissions";
 import { ShortlistButton } from "@/components/site-chrome";
+import { AvailabilityCard } from "@/components/availability";
 import { bangladeshLabel, isBangladeshWarning, type BangladeshEligibility } from "@/lib/bangladesh";
 import {
   Breadcrumbs, Disclaimer, FacultyCard, Grid, ProgramCard, ScholarshipCard,
@@ -254,6 +255,14 @@ export default async function UniversityPage({ params }: Props) {
                 {coverage.label}
               </p>
               <p className="mt-1 text-xs leading-relaxed text-slate-600">{coverage.detail}</p>
+              {/* Availability is a different question from admissions coverage: it answers whether
+                  there is an application to make at all, and is shown apart from every eligibility
+                  statement (Campaign 77). */}
+              {data.availability && (
+                <div className="mt-3">
+                  <AvailabilityCard reading={data.availability} compact />
+                </div>
+              )}
               <BangladeshEligibilityNote value={u.bangladesh_eligibility} />
               <ul className="mt-3 space-y-3 text-sm">
                 {ADMISSIONS_LEVELS.map(({ level, label }) => {

@@ -71,6 +71,14 @@ class StudentProfile(Base, TimestampMixin):
     cgpa: Mapped[Optional[float]] = mapped_column(Float)
     cgpa_scale: Mapped[Optional[float]] = mapped_column(Float, default=4.0)
     graduation_year: Mapped[Optional[int]] = mapped_column(Integer)
+    #: Campaign 75. "3" and "4" are the answer that decides whether a Bangladeshi bachelor's is even
+    #: comparable with a programme that asks for four years, and the old profile could not express
+    #: it - so the engine had no choice but to assume. NULL means the student has not said.
+    qualification_duration_years: Mapped[Optional[float]] = mapped_column(Float)
+    #: Where the qualification was awarded (ISO 3166-1 alpha-2 or a country name). This is what
+    #: decides whether a Bangladesh-specific equivalency rule applies at all; NULL is "not stated",
+    #: never "Bangladesh by default".
+    awarding_country: Mapped[Optional[str]] = mapped_column(String(80))
     study_gap_years: Mapped[Optional[float]] = mapped_column(Float, default=0)
     backlogs: Mapped[Optional[int]] = mapped_column(Integer, default=0)
     completed_subjects: Mapped[List[str]] = mapped_column(JSONType, default=list)
@@ -289,6 +297,12 @@ class DataVerification(Base, TimestampMixin):
     #: When the excerpt was taken. Later than ``retrieved_at`` whenever a fresh observation was
     #: needed; the original snapshot is left exactly as it was.
     evidence_captured_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    #: The ``evidence_text_hash`` at the moment a reviewer approved this claim (Campaign 77). An
+    #: approval is bound to the sentence that was read: when a later capture records different prose,
+    #: ``verification_policy`` reports PASSAGE_CHANGED and the value stops being presented as current
+    #: until somebody reads the new wording. NULL means the approval predates this binding or the
+    #: claim carried no captured passage, and it never means "any wording will do".
+    reviewed_evidence_hash: Mapped[Optional[str]] = mapped_column(String(64))
 
 
 class CatalogueChange(Base, TimestampMixin):
@@ -670,3 +684,41 @@ class AdmissionConstraint(Base, TimestampMixin):
     source_url: Mapped[Optional[str]] = mapped_column(String(600))
     source_type: Mapped[Optional[str]] = mapped_column(String(60))
     retrieved_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+
+class AutomationRun(Base, TimestampMixin):
+    """One execution of the external operations scheduler, recorded so a failure is visible (C77).
+
+    Render's Free tier sleeps, so the schedule cannot be trusted to an in-process thread; an outside
+    caller (Google Apps Script) drives the maintenance jobs instead. That caller is another machine,
+    so "did the job run, and did it work?" has to be answerable from the database rather than from a
+    log line nobody reads. Each signed request becomes exactly one row here.
+
+    **Idempotency and replay.** ``execution_id`` is the caller's request id and is unique: a retried
+    delivery of the same request returns the first run's result instead of doing the work twice, and
+    a body replayed with a new request id but a stale timestamp is refused before it reaches this
+    table. The scheduler's jobs are individually idempotent, and this row is the second lock.
+
+    **What it deliberately does not hold.** No secret, no token, no student data. ``diagnostic`` is
+    the jobs' own result summaries, already sanitized by ``tasks``; ``error_category`` is a short
+    enum-ish label ("JOB_FAILED", "TIMEOUT", ...) so a dashboard can group failures without parsing
+    free text.
+    """
+    __tablename__ = "automation_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    #: The caller-supplied request id (UUID-ish). Unique: one request, one execution, ever.
+    execution_id: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    #: Who called: "GOOGLE_APPS_SCRIPT" today; a label rather than an auth fact.
+    source: Mapped[str] = mapped_column(String(40), default="GOOGLE_APPS_SCRIPT")
+    #: Comma-separated task names actually attempted, in order.
+    tasks: Mapped[str] = mapped_column(String(400), default="")
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    #: OK | FAILED | PARTIAL | REFUSED | IDEMPOTENT
+    status: Mapped[str] = mapped_column(String(20), default="OK", index=True)
+    duration_ms: Mapped[Optional[int]] = mapped_column(Integer)
+    #: A short, groupable label for a dashboard; never a stack trace.
+    error_category: Mapped[Optional[str]] = mapped_column(String(40))
+    #: Per-task result summaries. Sanitized by the tasks themselves; no secret is added here.
+    diagnostic: Mapped[Optional[dict]] = mapped_column(JSONType)

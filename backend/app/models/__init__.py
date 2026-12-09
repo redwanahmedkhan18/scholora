@@ -28,6 +28,7 @@ from app.models.crm import (  # noqa: F401
     ApplicationStatusHistory,
     Appointment,
     AuditLog,
+    AutomationRun,
     Brochure,
     DataVerification,
     Document,
@@ -60,4 +61,8 @@ from app.models.education import (  # noqa: F401
     University,
     UniversityPartnership,
     UniversityRanking,
+)
+from app.models.eligibility import (  # noqa: F401
+    EligibilityAssessment,
+    EligibilityAssessmentItem,
 )

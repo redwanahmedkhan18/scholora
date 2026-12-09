@@ -500,7 +500,13 @@ def university_detail(slug: str, db: Session = Depends(get_db)):
     by_level: Dict[str, List[Dict[str, Any]]] = {}
     for p in programs:
         by_level.setdefault(p.degree_level, []).append(S.program(p))
+    from app.services import availability as availability_service
+
     return {"university": S.university(u, full=True, program_count=len(programs)),
+            # Whether there is an application to make, kept deliberately beside - never inside - the
+            # programme requirements (Campaign 77).
+            "availability": availability_service.availability(db, university_id=u.id,
+                                                              applicant_country_iso2="BD"),
             "programs": [S.program(p) for p in programs],
             "programs_by_level": by_level,
             # The spec's four-level hierarchy, served as a tree. `departments` stays flat
