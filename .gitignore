@@ -594,3 +594,8 @@ secrets.local.json
 
 # Temporary patch files
 *.patch.tmp
+
+# Campaign 77: the admin destination-coverage route is application source, not a test-coverage
+# report directory. Re-include it explicitly (the broad `coverage/` rules above would drop it).
+!frontend/src/app/admin/coverage/
+!frontend/src/app/admin/coverage/page.tsx

@@ -32,6 +32,11 @@ from app.models.base import TimestampMixin
 CYCLE_UPCOMING = "UPCOMING"
 CYCLE_OPEN = "OPEN"
 CYCLE_CLOSED = "CLOSED"
+#: Recruitment stopped by the institution's own statement ("Recruitment is currently paused"). Only a
+#: reviewer can record it: no date arithmetic produces a pause, and a closed deadline is not one.
+#: Campaign 77 added it because Campaign 76 captured exactly such a sentence and the vocabulary
+#: could not hold it without calling a paused route "closed" or "not eligible".
+CYCLE_PAUSED = "PAUSED"
 CYCLE_HISTORICAL = "HISTORICAL"
 CYCLE_UNDETERMINED = "UNDETERMINED"
 

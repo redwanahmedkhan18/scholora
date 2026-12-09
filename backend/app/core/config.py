@@ -126,6 +126,15 @@ class Settings(BaseSettings):
     # Shared secret the Next.js server sends on server-side rendering calls so a build is
     # not rate-limited by its own backend. Never exposed to the browser.
     internal_api_token: str = "dev-internal-render-token"
+    # Shared HMAC-SHA256 secret the Google Apps Script scheduler uses to call
+    # ``POST /internal/automation/google-run``. Deliberately empty by default: with no secret
+    # configured the endpoint fails closed rather than accepting unsigned maintenance requests.
+    # It is only ever placed in Google Script Properties and this deployment's secret store - never
+    # in git, a browser bundle, a query string or a log line.
+    automation_hmac_secret: str = ""
+    #: How far a signed request's timestamp may drift from server time before it is refused. Small
+    #: enough to make a captured request useless quickly, long enough to tolerate clock skew.
+    automation_hmac_skew_seconds: int = 300
     scheduler_enabled: bool = True           # in-process jobs when Celery is absent
     allow_in_process_scheduler_in_production: bool = False
     celery_broker_url: str = ""              # set => run workers instead

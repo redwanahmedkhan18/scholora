@@ -69,6 +69,7 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
               <NavLink href="/admin/audit" label="Audit log" active={pathname === "/admin/audit"} />
               <NavLink href="/admin/operations" label="Operations & AI" active={pathname === "/admin/operations"} />
               <NavLink href="/admin/data" label="Data import & verification" active={pathname === "/admin/data"} />
+              <NavLink href="/admin/coverage" label="Destination coverage" active={pathname === "/admin/coverage"} />
               <NavLink href="/admin/platform" label="Platform settings" active={pathname === "/admin/platform"} />
               <NavLink href="/admin/extraction" label="Read a university website" active={pathname === "/admin/extraction"} />
               <NavLink href="/admin/readiness" label="Go-live & verification" active={pathname === "/admin/readiness"} />

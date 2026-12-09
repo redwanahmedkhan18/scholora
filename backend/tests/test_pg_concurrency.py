@@ -616,9 +616,14 @@ def test_a_duplicate_version_cannot_be_inserted_even_by_raw_sql(factory):
 # =====================================================================
 def test_the_server_is_really_postgresql(engine):
     version = _pg_version(engine)
-    assert version.startswith("16."), version
+    # The concurrency guarantees proved below are PostgreSQL behaviours (row locks, SKIP LOCKED,
+    # READ COMMITTED re-evaluation), not any particular minor release's. Production runs PostgreSQL
+    # 17; the suite must run on 16 *or* 17 so a developer's local 16 is not a false failure and the
+    # 17 target is not silently unchecked. The assertion below still proves a *real* PostgreSQL.
+    major = version.split(".", 1)[0]
+    assert major in {"16", "17"}, version
     with engine.connect() as conn:
-        assert conn.execute(text("SHOW server_version_num")).scalar_one().startswith("16")
+        assert conn.execute(text("SHOW server_version_num")).scalar_one().startswith(major)
         # SKIP LOCKED is the primitive the outbox relies on; prove the server has it.
         conn.execute(text("SELECT 1 FROM (SELECT 1 AS id FOR UPDATE SKIP LOCKED) s"))
 

@@ -14,7 +14,17 @@ from sqlalchemy.exc import TimeoutError as SATimeoutError
 # private alias so `app` here is unambiguously the FastAPI instance below, not the package
 # (the module/instance name collision broke both mypy's view and reader intuition).
 import app.models as _models  # noqa: F401
-from app.api.v1.routers import actions, admin, admin_extra, admin_platform, integrations, public, student
+from app.api.v1.routers import (
+    actions,
+    admin,
+    admin_extra,
+    admin_platform,
+    automation,
+    eligibility,
+    integrations,
+    public,
+    student,
+)
 from app.core import connectivity, revision
 from app.core.config import settings
 from app.core.connectivity import log_database_error, redis_summary, summarize_database_url
@@ -232,12 +242,20 @@ def readiness(response: Response):
 app.include_router(public.router, prefix=f"{settings.api_v1_prefix}")
 app.include_router(actions.router, prefix=f"{settings.api_v1_prefix}")
 app.include_router(student.router, prefix=f"{settings.api_v1_prefix}")
+# Campaign 75: requirements, assessments and missing-information reads. Mounted before the admin
+# routers so nothing generic can shadow them.
+app.include_router(eligibility.router, prefix=f"{settings.api_v1_prefix}")
 app.include_router(integrations.router, prefix=f"{settings.api_v1_prefix}")
 # admin_extra and admin_platform first: their concrete paths must win over admin.py's
 # /{resource} catch-all, which would otherwise swallow /config, /import/* and /retrieval/*.
 app.include_router(admin_extra.router, prefix=f"{settings.api_v1_prefix}/admin")
 app.include_router(admin_platform.router, prefix=f"{settings.api_v1_prefix}/admin")
 app.include_router(admin.router, prefix=f"{settings.api_v1_prefix}/admin")
+# Campaign 77: the authenticated external-scheduler endpoint lives at the root, not under the public
+# API prefix, so its address is exactly ``/internal/automation/google-run``. It is server-to-server
+# only (HMAC-signed) and is never reached by a browser; the global rate limiter only throttles paths
+# under the API prefix, and this route carries its own burst guard inside ``app.services.automation``.
+app.include_router(automation.router)
 
 
 @app.exception_handler(OperationalError)

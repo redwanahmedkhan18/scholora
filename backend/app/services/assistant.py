@@ -38,7 +38,10 @@ INTENTS = [
     ("admissions_cycle", ["admissions cycle", "admission cycle", "academic year", "cycle covers",
                           "which cycle", "what cycle", "cycle does", "cycle is", "cycle for",
                           "cycle", "admissions guide", "admission guide", "application guide",
-                          "guidebook", "application window", "applications open", "applications are open",
+                          "guidebook", "application window",
+                          # "applications open / are open" moved to application_availability in
+                          # Campaign 77: "are applications open?" is an availability question, while
+                          # "when does the application window close?" is still a cycle question.
                           "application opens", "applications close", "applications closed",
                           "closing date", "opening date", "deadline passed", "deadline still valid",
                           # A comparison is only a *cycle* comparison when it compares cycles,
@@ -52,6 +55,21 @@ INTENTS = [
                           "superseded", "published its", "published a new", "still valid",
                           "admission year", "opened applications", "opening applications",
                           "has opened"]),
+    # Campaign 75. Visa and immigration permission is a decision of a government, not of a
+    # university: it is a separate intent, answered separately, and never inferred from admission.
+    ("visa", ["visa", "immigration", "student visa", "study permit", "residence permit", "cas number",
+              "i-20", "i20", "brp", "embassy", "tier 4", "right to remain"]),
+    # Campaign 77. "Can I apply?" is an availability question with an eligibility question attached,
+    # and the two must not be merged: a paused route is not a rejection and an open route is not an
+    # offer. Placed before the resource intents so "can I still apply for X" is not answered with a
+    # programme list.
+    ("application_availability", ["can i still apply", "am i able to apply", "can i apply now",
+                                  "is it too late", "too late to apply", "still accepting",
+                                  "accepting applications", "applications open", "is it open",
+                                  "recruitment paused", "recruitment is paused", "is recruitment",
+                                  "should i apply now", "when can i apply", "can i submit",
+                                  "is the intake open", "intake open", "paused intakes",
+                                  "suspended intake", "campus paused"]),
     ("english_requirements", ["ielts", "toefl", "pte", "duolingo", "english language",
                              "english requirement", "english test", "band score",
                              "medium of instruction", "english proficiency"]),
@@ -102,15 +120,34 @@ INTENTS = [
 ]
 
 
-#: "Compare" only means a cycle comparison when the thing compared is a cycle, a guide, a document or
-#: a year. Measured (Campaign 24): "Compare Glasgow and Coventry tuition" was routed to the cycle
-#: answer, which then had nothing to say about tuition at all.
+#: A first-person eligibility ask. Deliberately narrow: "does Glasgow require IELTS 6.5" is a
+#: requirement question, and only "am I / can I / do I" makes it a question about the student.
+#: It also has to be about the student's *standing*, not about where an application is filed: "Where
+#: can I apply for undergraduate admission at Nagoya University?" asks for a URL, and promoting it to
+#: an eligibility question removed the admissions links the student asked for (a real regression,
+#: caught by test_campaign20_admissions_levels). The negative lookbehinds carry that case - "can I
+#: apply for MSc X" is a question about the student, "where/how can I apply" is not.
+_ASKS_OWN_ELIGIBILITY = re.compile(
+    r"(?<!where )(?<!how )\b(am\s+i|do\s+i|can\s+i|will\s+i|would\s+i)\b[^.?!]{0,60}"
+    r"\b(eligib\w*|qualif\w*|get\s+in|be\s+admitted|apply|meet\s+the\s+requirement\w*|"
+    r"have\s+a\s+chance)\b", re.I)
+
 #: "Where is it / which campus" is a location question, not an eligibility one.
 _ASKED_WHERE = re.compile(r"\bwhere\b|\bcampus\b|\blocated\b|\bcity\b|\baddress\b", re.I)
+
+#: A "where/how do I apply" question is about the *route*, not the route's current state. Only a
+#: temporal or status cue makes an availability question out of one ("...apply now?", "...still
+#: apply?"). Used by ``detect_intent`` to keep Campaign 77's availability intent from capturing the
+#: admissions-page lookup that Campaign 20 established.
+_ASKS_WHEN_TO_APPLY = re.compile(
+    r"\b(now|still|currently|yet|too late|open|closed|paused|suspended)\b", re.I)
 #: Words that make a Bangladesh question an *acceptance* question.
 _ASKS_ACCEPTANCE = re.compile(r"\baccept|\beligib|\bqualif|\bentry\b|\bapply\b|\badmi|\brequir|"
                               r"\bhsc\b|\bssc\b|\brecogni", re.I)
 
+#: "Compare" only means a cycle comparison when the thing compared is a cycle, a guide, a document or
+#: a year. Measured (Campaign 24): "Compare Glasgow and Coventry tuition" was routed to the cycle
+#: answer, which then had nothing to say about tuition at all.
 _CYCLE_COMPARE = re.compile(
     r"compar\w*[^.]{0,60}?\b(?:cycles?|guides?|prospectus|brochure|documents?|pdf|years?|intakes?)\b",
     re.IGNORECASE)
@@ -202,8 +239,15 @@ def detect_intent(text: str) -> str:
     low = (text or "").lower()
     if _CYCLE_COMPARE.search(low):
         return "admissions_cycle"
+    # "Where/How can I apply for X" asks for the route (a URL), not whether the route is currently
+    # open. Campaign 77's availability intent must not swallow it, exactly as eligibility does not
+    # (see ``_ASKS_OWN_ELIGIBILITY``). A genuinely availability-flavoured question always carries a
+    # temporal cue, which ``_ASKS_WHEN_TO_APPLY`` requires here.
+    asks_where = _ASKED_WHERE.search(low) or low.startswith(("how ", "where "))
     for intent, keys in INTENTS:
         if _mentions(low, keys):
+            if intent == "application_availability" and asks_where and not _ASKS_WHEN_TO_APPLY.search(low):
+                continue
             return intent
     return "general"
 
@@ -657,6 +701,14 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
     # question whatever words it uses: "Does Ask Scope University accept Bangladesh qualifications?"
     # matched no eligibility keyword and was answered with the institution's campus address. The
     # exceptions are questions about where the institution is, which are not about eligibility.
+    # A student asking whether *they* are eligible is asking an eligibility question, whatever
+    # subject keywords the sentence also contains. "My IELTS is 7.0, am I eligible?" used to match
+    # `english_requirements` on the word IELTS and be answered as a requirement lookup - a
+    # requirement listed under a question about the person.
+    if intent in ("english_requirements", "find_program", "find_university", "general") \
+            and _ASKS_OWN_ELIGIBILITY.search(question or ""):
+        intent = "check_eligibility"
+
     if intent in ("find_university", "general") and named is not None \
             and bangladesh.question_is_bangladesh(question) \
             and not _ASKED_WHERE.search(question) \
@@ -689,6 +741,23 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
                            f"won't say there is none. A counselor can check the institution's own "
                            f"admissions page with you."),
                 "data": {"institution": {"name": named.name, "slug": named.slug}},
+                "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}
+
+    if intent == "visa":
+        where = f" for {named.name}" if named is not None else ""
+        return {"intent": intent, "grounded": False, "citations": [], "disclaimer": None,
+                # Wording note: each sentence opens with a policy/abstention phrase the claim
+                # validator recognises (_NOTICE_RE), because "visa" is otherwise a category trigger
+                # and the sentence would be withheld as an unsupported claim - leaving the student
+                # only the pointer sentence (Campaign 76).
+                "answer": (f"Visa and immigration permission{where} is decided by a government, not "
+                           f"by the university, and it is a separate question from admission. "
+                           f"I don't have a verified immigration record to quote here, and an offer "
+                           f"of admission is not a visa. The only reliable source is the official "
+                           f"immigration authority of the country you will study in - a counselor "
+                           f"can point you to the right one."),
+                "data": ({"institution": {"name": named.name, "slug": named.slug}}
+                         if named is not None else {}),
                 "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}
 
     if intent == "admission_guarantee":
@@ -731,6 +800,33 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
                 "disclaimer": None if data.get("admissions_cycles") else result.get("disclaimer"),
                 "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}
 
+    if intent == "application_availability":
+        # Campaign 77: availability and eligibility are returned as two separate readings. The
+        # student is told both, and neither is allowed to stand in for the other.
+        from app.services import availability as availability_service
+
+        uni = named or institution_for_question(db, question)
+        if uni is None:
+            return {"intent": intent,
+                    "answer": ("Tell me which institution you mean and I will check whether there is "
+                               "an application to make right now. Availability is recorded separately "
+                               "from your academic eligibility."),
+                    "data": {}, "citations": [], "grounded": False, "disclaimer": None,
+                    "scope": {"status": scope.status, "reason": None, "clarify_slot": "institution"}}
+        reading = availability_service.availability(
+            db, university_id=uni.id, applicant_country_iso2="BD")
+        answer = availability_service.answer_text(uni.name, reading)
+        cites: List[Dict[str, Any]] = []
+        evidence = reading.get("evidence") or {}
+        if evidence.get("source_url"):
+            cites.append({"label": f"{uni.name} - admissions availability", "url": evidence["source_url"],
+                          "verified_at": evidence.get("verified_at")})
+        data.update({"institution": {"name": uni.name, "slug": uni.slug},
+                     "availability": reading})
+        return {"intent": intent, "answer": answer, "data": data, "citations": cites[:5],
+                "grounded": bool(cites), "disclaimer": None,
+                "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}
+
     if intent == "check_eligibility" and bangladesh.question_is_bangladesh(question):
         # A Bangladesh qualification question is answered from its own recorded claim, never from
         # the general international admissions page (Campaign 24).
@@ -738,18 +834,18 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
         if uni is not None:
             state = bangladesh.summary(db, university_id=uni.id)
             text = bangladesh.answer_text(question, uni.name, state)
-            evidence: Dict[str, Any] = {
+            ban_evidence: Dict[str, Any] = {
                 "institution": {"name": uni.name, "slug": uni.slug,
                                 "source_url": uni.source_url, "verified": True}}
-            cites: List[Dict[str, Any]] = []
+            ban_cites: List[Dict[str, Any]] = []
             if state["verified"]:
-                evidence["bangladesh_eligibility"] = [state]
+                ban_evidence["bangladesh_eligibility"] = [state]
                 if state.get("source_url"):
-                    cites.append({"label": f"{uni.name} - Bangladesh eligibility statement",
-                                  "url": state["source_url"],
-                                  "verified_at": state.get("verified_at")})
+                    ban_cites.append({"label": f"{uni.name} - Bangladesh eligibility statement",
+                                      "url": state["source_url"],
+                                      "verified_at": state.get("verified_at")})
             for override in state.get("programme_overrides") or []:
-                evidence.setdefault("bangladesh_eligibility", []).append(override)
+                ban_evidence.setdefault("bangladesh_eligibility", []).append(override)
             # A published nationality-scoped condition is a separate, reviewed fact: it does not make
             # anybody "eligible", but it is exactly what a Bangladeshi applicant needs to know, and
             # leaving it out while saying "nothing is verified" would hide the one thing we do hold.
@@ -757,16 +853,24 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
 
             conditions = constraints_service.summary_for_students(db, uni.id)
             if conditions["answerable"]:
-                evidence["admission_constraints"] = conditions
+                ban_evidence["admission_constraints"] = conditions
                 text = f"{text} One published condition does apply: {'; '.join(conditions['lines'])}."
-                cites += [{"label": f"{uni.name} - published admission conditions",
-                           "url": item.get("source_url"),
-                           "verified_at": item.get("verified_at")}
-                          for item in conditions["nationality"] if item.get("source_url")]
-            return {"intent": intent, "answer": text, "data": evidence, "citations": cites[:5],
+                ban_cites += [{"label": f"{uni.name} - published admission conditions",
+                               "url": item.get("source_url"),
+                               "verified_at": item.get("verified_at")}
+                              for item in conditions["nationality"] if item.get("source_url")]
+            return {"intent": intent, "answer": text, "data": ban_evidence,
+                    "citations": ban_cites[:5],
                     "grounded": bool(state["verified"] or conditions["answerable"]),
                     "disclaimer": None,
                     "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}
+
+    if intent == "check_eligibility":
+        # Campaign 75 (C71-5). An eligibility question is answered by the deterministic,
+        # evidence-aware engine - never by listing requirements under an eligibility heading, which
+        # is what used to happen and which a student reasonably reads as "I have been assessed".
+        return _eligibility_answer(db, question, named, scope, context,
+                                   enforce_policy=enforce_policy)
 
     if intent in ("find_program", "find_university", "tuition", "intake", "check_eligibility",
                   "english_requirements"):
@@ -804,6 +908,179 @@ def answer(db: Session, question: str, context: Optional[Dict[str, Any]] = None,
     return {"intent": intent, "answer": text, "data": data, "citations": citations[:10],
             "grounded": grounded, "disclaimer": UNAVAILABLE_MESSAGE if not grounded else None,
             "scope": {"status": scope.status, "reason": None, "clarify_slot": None}}
+
+
+# ------------------------------------------------------- eligibility answers (Campaign 75)
+#: A fact about the student is only a fact when the student said it in the first person. "Does
+#: Glasgow require IELTS 6.5?" is a question about the institution and must never become "your IELTS
+#: is 6.5" - the old reading did exactly that kind of promotion and it is how requirement values
+#: leaked into statements about a person.
+_FIRST_PERSON = re.compile(
+    r"\b(my|i\s+have|i've|i\s+got|i\s+scored|i\s+achieved|i\s+hold|i\s+completed|i\s+studied)\b",
+    re.I)
+_IELTS_STATEMENT = re.compile(r"ielts[^0-9\n]{0,24}([0-9]{1}(?:\.[0-9])?)", re.I)
+_CGPA_STATEMENT = re.compile(r"\b(?:cgpa|gpa)\b[^0-9\n]{0,16}([0-9]{1,2}(?:\.[0-9]{1,2})?)", re.I)
+_SCALE_STATEMENT = re.compile(r"(?:out\s+of|on\s+(?:a|the))\s*([0-9]{1,3})(?:\.0)?(?:\s*point)?"
+                              r"(?:\s*scale)?", re.I)
+
+_PROFILE_FACT_KEYS = (
+    "highest_qualification", "major", "cgpa", "cgpa_scale", "ielts_overall", "ielts_lowest_band",
+    "toefl_ibt", "pte_academic", "duolingo", "nationality", "awarding_country",
+    "qualification_duration_years", "work_experience_years", "study_gap_years",
+    "research_interests", "research_experience",
+)
+
+_DEGREE_TO_QUALIFICATION = {"BACHELOR": "Bachelor", "MASTER": "Master", "PHD": "PhD"}
+
+
+def applicant_facts(question: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The applicant facts the student actually supplied - from a bound profile or the sentence.
+
+    Nothing is inferred and nothing is defaulted. A value that is absent stays absent so that the
+    assessment can name it as the information it needs, instead of quietly comparing a requirement
+    against an assumption.
+    """
+    facts: Dict[str, Any] = {}
+    profile = (context or {}).get("profile") or {}
+    for key in _PROFILE_FACT_KEYS:
+        value = profile.get(key)
+        if value not in (None, "", []):
+            facts[key] = value
+
+    if _FIRST_PERSON.search(question):
+        degree = _DEGREE_TO_QUALIFICATION.get(_guess_degree(question))
+        if degree:
+            facts["highest_qualification"] = degree
+        match = _IELTS_STATEMENT.search(question)
+        if match:
+            facts["ielts_overall"] = float(match.group(1))
+        match = _CGPA_STATEMENT.search(question)
+        if match:
+            value = float(match.group(1))
+            if 0 < value <= 100:
+                facts["cgpa"] = value
+        match = _SCALE_STATEMENT.search(question)
+        if match:
+            facts.setdefault("cgpa_scale", float(match.group(1)))
+
+    if bangladesh.question_is_bangladesh(question):
+        # Where the qualification was awarded is what decides whether a Bangladesh-specific rule
+        # applies; a Bangladeshi question is the only evidence we have of that here.
+        facts.setdefault("awarding_country", "Bangladesh")
+        facts.setdefault("nationality", "Bangladesh")
+    return facts
+
+
+def _named_program(db: Session, question: str, university_id: Optional[int] = None):
+    """The programme whose published name appears in the question, if one does.
+
+    The catalogue holds tens of programmes, not thousands, so an explicit name match is both cheap
+    and exact. A question that names no programme deliberately resolves to nothing rather than to
+    "the first programme at that university".
+    """
+    low = (question or "").casefold()
+    stmt = (select(Program)
+            .options(selectinload(Program.requirement), selectinload(Program.university))
+            .where(Program.is_published.is_(True)))
+    if university_id is not None:
+        stmt = stmt.where(Program.university_id == university_id)
+    best = None
+    for row in db.execute(stmt.limit(500)).scalars().all():
+        name = (row.name or "").casefold()
+        if name and name in low and (best is None or len(name) > len(best.name or "")):
+            best = row
+    return best
+
+
+def _assessment_data(result: Dict[str, Any]) -> Dict[str, Any]:
+    """The slice of an assessment that belongs in an answer's evidence block.
+
+    Only *verified* requirement values go in: the answer may quote those, and claim validation must
+    not be able to support a figure from a requirement whose evidence is pending or disputed.
+    """
+    verified = [d for d in result["dimensions"]
+                if d["evidence_status"] == "VERIFIED" and (d.get("requirement") or {}).get("value")]
+    return {
+        "verdict": result["verdict"],
+        "verdict_label": result["verdict_label"],
+        "verified_requirements": [
+            {"label": d["label"], "value": d["requirement"]["value"],
+             "source_url": (d.get("evidence") or {}).get("source_url")}
+            for d in verified
+        ],
+        "unknown_dimensions": [d["label"] for d in result["dimensions"]
+                               if d["mandatory"] and d["outcome"] == "UNKNOWN"],
+        "unsatisfied_dimensions": [d["label"] for d in result["dimensions"]
+                                   if d["mandatory"] and d["outcome"] == "NOT_SATISFIED"],
+        "missing_information": [item["ask"] for item in result["missing_information"]],
+        "evaluator_version": result["evaluator_version"],
+    }
+
+
+def _eligibility_answer(db: Session, question: str, named, scope, context: Dict[str, Any], *,
+                        enforce_policy: bool = True) -> Dict[str, Any]:
+    """One eligibility question, answered by the deterministic assessment engine.
+
+    The shape of every branch is the same: say what the record states, say what is unknown, ask only
+    for the information that is actually missing. No branch lists requirements under a verdict it did
+    not earn.
+    """
+    from app.services import eligibility_assessment as engine
+
+    facts = applicant_facts(question, context)
+    scope_payload = {"status": scope.status, "reason": None, "clarify_slot": None}
+    program = _named_program(db, question, named.id if named is not None else None)
+    if program is None:
+        candidates = search_programs(db, limit=4, enforce_policy=enforce_policy, scope=scope,
+                                     university_id=named.id if named is not None else None)
+        if len(candidates) == 1:
+            program = _named_program(db, candidates[0]["name"], candidates[0]["university_id"])
+        if program is None:
+            where = f" at {named.name}" if named is not None else ""
+            names = ", ".join(c["name"] for c in candidates[:3])
+            detail = (f" More than one programme matches: {names}. Tell me which one you mean."
+                      if candidates else
+                      " Tell me the institution and the programme, for example "
+                      "'MSc Artificial Intelligence at the University of Texas at Arlington'.")
+            return {
+                "intent": "check_eligibility",
+                "answer": (f"I can't assess eligibility{where} without knowing which programme you "
+                           f"mean. Eligibility is decided programme by programme, and a general "
+                           f"admissions page is not a Bangladesh-specific acceptance.{detail}"),
+                "data": {"eligibility_assessment": {
+                    "verdict": engine.UNKNOWN,
+                    "verdict_label": engine.VERDICT_LABELS[engine.UNKNOWN],
+                }},
+                "citations": [], "grounded": False, "disclaimer": None,
+                "scope": scope_payload,
+            }
+
+    result = engine.assess(db, program, facts)
+    university_name = getattr(getattr(program, "university", None), "name", None) or "this institution"
+    where = f"{program.name} at {university_name}"
+    lines: List[str] = [engine.explain_for_student(result, where)]
+
+    verified = [d for d in result["dimensions"]
+                if d["evidence_status"] == "VERIFIED" and (d.get("requirement") or {}).get("value")]
+    if verified:
+        lines.append("Entry requirements the institution's verified record states. These are "
+                     "requirements, not an assessment of you:")
+        for dim in verified[:6]:
+            lines.append(f"- {dim['label']}: {dim['requirement']['value']}")
+    unknown = [d["label"] for d in result["dimensions"]
+               if d["mandatory"] and d["outcome"] == engine.OUTCOME_UNKNOWN]
+    if unknown:
+        lines.append("Not established, and not guessed: " + "; ".join(unknown) + ".")
+    asks = [item["ask"] for item in result["missing_information"]]
+    if asks:
+        lines.append("To take this further I would need only: " + "; ".join(asks[:4]) + ".")
+
+    citations = [{"label": c["label"], "url": c["url"], "verified_at": c.get("verified_at")}
+                 for c in result["citations"] if c.get("url")][:5]
+    return {"intent": "check_eligibility", "answer": "\n".join(lines),
+            "data": {"eligibility_assessment": _assessment_data(result)},
+            "citations": citations, "grounded": bool(citations), "disclaimer": None,
+            "scope": scope_payload}
 
 
 def _render(intent: str, data: Dict[str, Any]) -> str:

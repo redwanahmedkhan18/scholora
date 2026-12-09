@@ -30,8 +30,8 @@ from app.core.database import get_db
 from app.core.deps import require_reviewer, require_role
 from app.models.crm import AuditLog, DataVerification, ImportBatch, ImportRow, User
 from app.models.education import Country, Program, University
-from app.services import email as email_service
 from app.services import (
+    coverage,
     email_templates,
     identity,
     importer,
@@ -40,6 +40,7 @@ from app.services import (
     review,
     source_verification,
 )
+from app.services import email as email_service
 
 router = APIRouter()
 
@@ -1128,6 +1129,9 @@ class CycleApproveIn(BaseModel):
     cycle_ends: Optional[date] = None
     published_on: Optional[date] = None
     historical: bool = False
+    #: The source states recruitment is paused. Recorded verbatim from the institution's own words;
+    #: it is an availability fact, never an eligibility decision (Campaign 77).
+    paused: bool = False
     note: str = ""
     #: The status the reviewer was shown; a stale decision is refused rather than applied.
     expected_status: Optional[str] = None
@@ -1191,7 +1195,7 @@ def admissions_cycle_approve(cycle_id: int, body: CycleApproveIn,
         normalized=body.normalized, application_opens=body.application_opens,
         application_closes=body.application_closes, cycle_starts=body.cycle_starts,
         cycle_ends=body.cycle_ends, published_on=body.published_on, historical=body.historical,
-        expected_status=body.expected_status)
+        paused=body.paused, expected_status=body.expected_status)
 
 
 @router.post("/admissions/cycles/{cycle_id}/reject")
@@ -1371,3 +1375,16 @@ def identity_cancel_email_change(user_id: int, db: Session = Depends(get_db),
         return identity.cancel_change(db, target=target, actor=user)
     except identity.EmailChangeError as exc:
         raise HTTPException(409, exc.message) from None
+
+
+@router.get("/coverage/destinations")
+def destination_coverage(db: Session = Depends(get_db),
+                         user: User = Depends(require_role("DATA_MANAGER"))):
+    """Evidence-backed coverage for every destination scope, with explicit numerators/denominators.
+
+    This is the reviewer's and owner's honest view of "how much of Scholara is actually evidenced?".
+    It counts an institution as covered only when it carries an official institutional source, keeps
+    Bangladesh evidence on its own axis, and always returns the denominator beside the count so the
+    figure reads as "N of 17 scopes ..." rather than an unanchored percentage. It reads only.
+    """
+    return coverage.destination_coverage(db)

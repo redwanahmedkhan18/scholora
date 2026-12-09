@@ -60,11 +60,20 @@ LABELS = {
 
 
 def _payload(row: Optional[DataVerification], status: str, *, scope: str,
-             verified: bool) -> Dict[str, Any]:
+             verified: bool, unresolved_conflict: bool = False,
+             evidence_status: Optional[str] = None) -> Dict[str, Any]:
+    state = evidence_status or ("VERIFIED" if verified else "UNKNOWN")
     return {
         "status": status,
         "label": LABELS[status],
-        "verified": verified,
+        "verified": verified and state == "VERIFIED",
+        #: VERIFIED | OUTDATED | NEEDS_REVIEW | CONFLICTING | UNKNOWN - what the read-time policy
+        #: says about the claim behind this statement, so a caller can say *why* it is unusable.
+        "evidence_status": state,
+        #: True when the register holds an *unresolved* CONFLICTING row for this field on the same
+        #: entity. A verified claim beside a disputed one is not a settled answer (Campaign 76):
+        #: the engine must not treat the survivor of an unresolved disagreement as the record.
+        "unresolved_conflict": unresolved_conflict,
         "scope": scope,
         "source_url": row.source_url if row else None,
         "source_type": row.source_type if row else None,
@@ -72,6 +81,18 @@ def _payload(row: Optional[DataVerification], status: str, *, scope: str,
         "verified_by": row.verified_by if row else None,
         "evidence": (row.field_value if row else None),
     }
+
+
+def _has_conflict(db: Session, entity_type: str, entity_id: Optional[int]) -> bool:
+    if entity_id is None:
+        return False
+    row = (db.query(DataVerification.id)
+           .filter(DataVerification.entity_type == entity_type,
+                   DataVerification.entity_id == entity_id,
+                   DataVerification.field_name == FIELD,
+                   DataVerification.status == "CONFLICTING")
+           .first())
+    return row is not None
 
 
 def _verified_rows(db: Session, entity_type: str, entity_id: int) -> List[DataVerification]:
@@ -82,6 +103,37 @@ def _verified_rows(db: Session, entity_type: str, entity_id: int) -> List[DataVe
                     DataVerification.status == "VERIFIED")
             .order_by(DataVerification.verified_at.desc())
             .all())
+
+
+def _claim_evidence_status(row: DataVerification) -> str:
+    """Whether this claim may be presented today (Campaign 76).
+
+    ``status == 'VERIFIED'`` says a reviewer approved the value once. It does not say the approval
+    is still inside the review window: a claim verified 400 days ago is ``OUTDATED`` and must not
+    support a current answer. The read-time policy is the one place that decides, so it is asked
+    here rather than the column being trusted.
+    """
+    from app.core import verification_policy as policy
+
+    record = {
+        "confidence": (row.status or ""),
+        "verified_at": row.verified_at,
+        "verified_by": row.verified_by,
+        "source_url": row.source_url,
+        "source_type": row.source_type,
+        "review_due_at": row.review_due_at,
+        # Campaign 77: the approval is bound to the reviewed passage; a changed page must be re-read.
+        "reviewed_evidence_hash": getattr(row, "reviewed_evidence_hash", None),
+        "evidence_text_hash": getattr(row, "evidence_text_hash", None),
+    }
+    decision = policy.evaluate(record)
+    if decision.usable:
+        return "VERIFIED"
+    if decision.reason in (policy.REASON_STALE, policy.REASON_REVIEW_OVERDUE):
+        return "OUTDATED"
+    if decision.reason == policy.REASON_CONFLICTING:
+        return "CONFLICTING"
+    return "NEEDS_REVIEW"
 
 
 def _best(db: Session, entity_type: str, entity_id: int) -> Optional[DataVerification]:
@@ -105,17 +157,26 @@ def eligibility(db: Session, *, university_id: int,
     answer is that nothing is verified. A programme claim is only used when it belongs to this
     institution, so a stray row cannot answer for the wrong university.
     """
-    if program_id is not None:
+    if program_id is not None and _program_belongs_to(db, program_id, university_id):
+        conflict = _has_conflict(db, "program", program_id) or _has_conflict(
+            db, "university", university_id)
         row = _best(db, "program", program_id)
         if row is not None:
-            if _program_belongs_to(db, program_id, university_id):
-                return _payload(row, (row.field_value or "").strip().upper(),
-                                scope="program", verified=True)
+            state = _claim_evidence_status(row)
+            return _payload(row, (row.field_value or "").strip().upper(),
+                            scope="program", verified=(state == "VERIFIED"),
+                            unresolved_conflict=conflict, evidence_status=state)
+    else:
+        conflict = _has_conflict(db, "university", university_id)
     row = _best(db, "university", university_id)
     if row is not None:
+        state = _claim_evidence_status(row)
         return _payload(row, (row.field_value or "").strip().upper(),
-                        scope="university", verified=True)
-    return _payload(None, BANGLADESH_ELIGIBILITY_NOT_VERIFIED, scope="university", verified=False)
+                        scope="university", verified=(state == "VERIFIED"),
+                        unresolved_conflict=conflict, evidence_status=state)
+    return _payload(None, BANGLADESH_ELIGIBILITY_NOT_VERIFIED, scope="university",
+                    verified=False, unresolved_conflict=conflict,
+                    evidence_status=("UNKNOWN" if conflict is False else "CONFLICTING"))
 
 
 def _program_belongs_to(db: Session, program_id: int, university_id: int) -> bool:
@@ -148,7 +209,9 @@ def summary(db: Session, *, university_id: int) -> Dict[str, Any]:
         programme = db.get(Program, row.entity_id)
         if programme is None or programme.university_id != university_id:
             continue
-        overrides.append({**_payload(row, value, scope="program", verified=True),
+        state = _claim_evidence_status(row)
+        overrides.append({**_payload(row, value, scope="program",
+                                     verified=(state == "VERIFIED"), evidence_status=state),
                           "programme": {"id": programme.id, "name": programme.name,
                                         "slug": programme.slug}})
     overrides.sort(key=lambda item: item["programme"]["name"])

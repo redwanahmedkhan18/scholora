@@ -481,11 +481,15 @@ def resolve_field(db: Session, record: DataVerification, *, status: str, actor_e
     if new_status == "VERIFIED":
         values["verified_at"] = now
         values["verified_by"] = actor_email
+        # Bind the approval to the passage the reviewer was looking at, so a later capture of
+        # different wording invalidates it instead of inheriting the old approval (Campaign 77).
+        values["reviewed_evidence_hash"] = (record.evidence_text_hash or None)
     else:
         # The verification belongs to the value that was verified. Once the value is disputed,
         # keeping the old stamp would let the policy treat a rejected figure as current.
         values["verified_at"] = None
         values["verified_by"] = None
+        values["reviewed_evidence_hash"] = None
 
     # Compare-and-swap on the state that was reviewed. The read-modify-write this replaces let
     # two reviewers both "succeed" - each one overwriting the other's decision, with two audit

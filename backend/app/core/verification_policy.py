@@ -59,6 +59,9 @@ REASON_STALE = "STALE"
 REASON_SECONDARY_ONLY = "SECONDARY_ONLY"
 REASON_YEAR_MISMATCH = "YEAR_MISMATCH"
 REASON_YEAR_UNKNOWN = "YEAR_UNKNOWN"
+#: The page passage changed after the reviewer approved it: the approval is bound to the sentence
+#: that was read, so a later capture of different words invalidates it (Campaign 77).
+REASON_PASSAGE_CHANGED = "PASSAGE_CHANGED"
 REASON_OK = "OK"
 
 #: Plain-English explanation the frontend can show beside a record.
@@ -75,6 +78,8 @@ REASON_NOTES: Dict[str, str] = {
                             "and has not been confirmed against the university or government source."),
     REASON_YEAR_MISMATCH: "Not presented as current: the recorded academic year is not the one asked about.",
     REASON_YEAR_UNKNOWN: "Not presented as current: the academic year this figure applies to is not recorded.",
+    REASON_PASSAGE_CHANGED: ("Not presented as current: the page this figure came from has changed since "
+                             "a reviewer approved the wording."),
     REASON_OK: "Verified against an official source, within the review window.",
 }
 
@@ -163,6 +168,15 @@ def evaluate(
     # types all fail: a record whose provenance cannot be classified is not verified.
     if source_type not in OFFICIAL_SOURCE_TYPES:
         return PolicyDecision(False, REASON_SECONDARY_ONLY, REASON_NOTES[REASON_SECONDARY_ONLY], age_days=age_days)
+
+    # An approval is bound to the sentence the reviewer read (Campaign 77). When the claim carries a
+    # fresh capture whose prose fingerprint differs from the fingerprinted approval, the value may
+    # still be right - but nobody has read the new wording, so it is not presented as current.
+    reviewed_hash = (_field(record, "reviewed_evidence_hash") or "").strip()
+    current_hash = (_field(record, "evidence_text_hash") or "").strip()
+    if reviewed_hash and current_hash and reviewed_hash != current_hash:
+        return PolicyDecision(False, REASON_PASSAGE_CHANGED,
+                              REASON_NOTES[REASON_PASSAGE_CHANGED], age_days=age_days)
 
     review_due = _as_utc(_field(record, "review_due_at"))
     if review_due is not None and review_due < now:
