@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Optional
 
 from sqlalchemy import func, select, update
 
@@ -421,6 +421,56 @@ def separate_worker_expected() -> bool:
 
 
 # ---------------------------------------------------- in-process scheduler
+#: Keys whose presence in a job result means "considerable work happened". A job that returns
+#: ``{"job": ..., "updated": 0}`` ran and found nothing to do, which is not the same event as a job
+#: that never ran - and before this they looked identical to anyone reading a log.
+_WORK_COUNT_KEYS = ("updated", "total", "count", "written", "sent", "checked", "flipped",
+                    "drained", "deleted", "indexed", "created", "sources_checked", "conflicts")
+
+
+def job_outcome(result: Any) -> str:
+    """``completed`` when the run did work, ``no_work`` when it ran and correctly did nothing.
+
+    Both mean the job *executed*. Neither may be confused with a job that never started, which is
+    the failure mode this exists to separate: a scheduled task that silently stops running is
+    invisible in a system that only logs failures.
+    """
+    if not isinstance(result, dict):
+        return "completed"
+    for key in _WORK_COUNT_KEYS:
+        value = result.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return "completed"
+    for value in result.values():
+        if isinstance(value, (list, dict)) and len(value) > 0:
+            return "completed"
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            return "completed"
+    return "no_work"
+
+
+def _summarize(result: Any, limit: int = 240) -> str:
+    """A short, log-safe description of a job result.
+
+    Scalars and lengths only: a job may legitimately return record contents, and a log line is not
+    the place for those.
+    """
+    if not isinstance(result, dict):
+        return str(result)[:limit]
+    parts = []
+    for key, value in result.items():
+        if value is None or isinstance(value, bool) or isinstance(value, (int, float)):
+            parts.append(f"{key}={value}")
+        elif isinstance(value, str):
+            # Short scalars are useful (a job name, a status); anything longer is content, and a
+            # job result may legitimately contain record text.
+            parts.append(f"{key}={value!r}" if len(value) <= 60
+                         else f"{key}[{len(value)} chars]")
+        elif isinstance(value, (list, dict, tuple, set)):
+            parts.append(f"{key}[{len(value)}]")
+    return "; ".join(parts)[:limit]
+
+
 class _Scheduler(threading.Thread):
     """Minimal, dependency-free periodic runner for single-node deployments."""
 
@@ -439,10 +489,7 @@ class _Scheduler(threading.Thread):
             for name, interval in SCHEDULE.items():
                 if now - self._last.get(name, 0) >= interval:
                     self._last[name] = now
-                    try:
-                        JOBS[name]()
-                    except Exception:
-                        log.exception("scheduled job %s failed", name)
+                    run_job_logged(name)
             self._stop.wait(60)
 
     def stop(self) -> None:
@@ -489,3 +536,23 @@ def run_job(name: str) -> Dict[str, Any]:
     if name not in JOBS:
         raise KeyError(name)
     return JOBS[name]()
+
+
+def run_job_logged(name: str) -> Optional[Dict[str, Any]]:
+    """Run one scheduled job and record that it ran, what it found, and how long it took.
+
+    One line per execution, and the outcome is part of it: ``outcome=no_work`` says the job ran
+    and there was nothing to do, which is evidence of a *working* scheduler. Without that word a
+    quiet period and a silently dead scheduler produced the same log - nothing.
+    """
+    started = time.monotonic()
+    try:
+        result = JOBS[name]()
+    except Exception:                                  # noqa: BLE001 - one job must not stop the loop
+        log.exception("scheduler job=%s outcome=failed duration_ms=%d",
+                      name, int((time.monotonic() - started) * 1000))
+        return None
+    log.info("scheduler job=%s outcome=%s duration_ms=%d result=%s",
+             name, job_outcome(result), int((time.monotonic() - started) * 1000),
+             _summarize(result))
+    return result if isinstance(result, dict) else None
