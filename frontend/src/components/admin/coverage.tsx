@@ -127,12 +127,33 @@ export function CoverageDashboard() {
         </section>
       )}
 
+      {data && (data.additional_destinations_in_catalogue ?? []).length > 0 && (
+        <section className="rounded-2xl bg-slate-50 p-4 text-[11px] leading-relaxed text-slate-700 ring-1 ring-slate-200">
+          <p className="font-bold text-slate-900">In the catalogue, but not a product scope</p>
+          <p className="mt-1">
+            These are seeded country records that are not one of the seventeen destination scopes. They
+            are shown so the absence is a statement, not an oversight — and they are never counted in
+            any coverage figure.
+          </p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-4">
+            {(data.additional_destinations_in_catalogue ?? []).map((e: Dict) => (
+              <li key={e.iso2 ?? e.name}>
+                <span className="font-semibold">{e.name}</span>
+                {e.iso2 ? <span className="ml-1 font-mono text-[10px] text-slate-400">{e.iso2}</span> : null}
+                {e.known_out_of_scope ? " — known out-of-scope seed; adding it as a destination is a product decision." : ""}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {data && (
         <section className="rounded-2xl bg-amber-50 p-4 text-[11px] leading-relaxed text-amber-900 ring-1 ring-amber-200">
           <p className="font-bold">What these numbers do not say</p>
           <ul className="mt-1 list-disc space-y-0.5 pl-4">
             <li>An institution with an official source is <em>covered</em>, not <em>complete</em>: programme-level figures can still be missing.</li>
             <li>“No source” for Bangladesh means no evidence was captured — it never means the university is ineligible.</li>
+            <li>Scotland (GB-SCT) is a region of the UK, counted once; the denominator is the seventeen product scopes.</li>
             <li>This is a baseline across the approved destinations, not a claim of worldwide university coverage.</li>
           </ul>
         </section>

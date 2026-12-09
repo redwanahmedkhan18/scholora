@@ -10,7 +10,7 @@ from __future__ import annotations
 from app.models.crm import DataVerification
 from app.models.education import Country
 from app.services import coverage as C
-from app.services.destinations import APPROVED_DESTINATIONS, APPROVED_REGIONS
+from app.services.destinations import CANONICAL_SCOPES, OUT_OF_SCOPE_DESTINATIONS
 
 from c75_helpers import cleanup, make_university, utc
 
@@ -21,17 +21,42 @@ def _dest_countries(db):
     return db.query(Country).all()
 
 
-def test_every_approved_scope_appears_with_a_denominator(db):
+def test_the_canonical_scopes_are_exactly_seventeen(db):
+    """Campaign 78: the denominator is the seventeen product scopes, not a raw row count."""
     report = C.destination_coverage(db)
     scopes = report["scopes"]
-    expected = len(APPROVED_DESTINATIONS) + len(APPROVED_REGIONS)
-    assert len(scopes) == expected, "one row per approved scope, no scope silently dropped"
-    summary = report["summary"]
-    # The headline is a sentence with both numbers in it, not a percentage.
-    assert f"of {expected} destination scopes" in summary["coverage_statement"]
+    assert len(scopes) == 17, "the canonical destination list is seventeen scopes"
+    assert report["summary"]["scopes_total"] == 17
+    assert report["summary"]["scopes_expected"] == 17
+    # The headline names both numbers, not a percentage.
+    assert "of 17 destination scopes" in report["summary"]["coverage_statement"]
     for scope in scopes:
         assert "institutions_with_official_source" in scope
         assert "institutions" in scope
+
+
+def test_scotland_is_a_region_of_the_uk_not_an_eighteenth_country(db):
+    report = C.destination_coverage(db)
+    by_iso = {s["iso2"]: s for s in report["scopes"]}
+    assert "GB" in by_iso and "GB-SCT" in by_iso, "both the UK and Scotland are scopes"
+    assert by_iso["GB-SCT"]["kind"] == "REGION"
+    assert by_iso["GB-SCT"]["parent"] == "GB"
+    assert by_iso["GB"]["kind"] == "COUNTRY"
+    # Scotland is counted exactly once in the scope list.
+    assert sum(1 for s in report["scopes"] if s["iso2"] == "GB-SCT") == 1
+
+
+def test_italy_is_in_the_catalogue_but_not_in_the_denominator(db):
+    report = C.destination_coverage(db)
+    canonical = {iso for iso, _n, _r, _k in CANONICAL_SCOPES}
+    assert "IT" not in canonical
+    assert "IT" in OUT_OF_SCOPE_DESTINATIONS
+    assert all(s["iso2"] != "IT" for s in report["scopes"]), "Italy is not a coverage scope"
+    # If an Italy country row exists, it is reported as out-of-scope, never counted.
+    extra = {e["iso2"]: e for e in report["additional_destinations_in_catalogue"]}
+    if "IT" in extra:
+        assert extra["IT"]["counted_in_denominator"] is False
+        assert extra["IT"]["known_out_of_scope"] is True
 
 
 def test_a_bare_institution_row_is_not_coverage(db):

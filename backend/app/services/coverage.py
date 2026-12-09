@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 from app.core.verification_policy import OFFICIAL_SOURCE_TYPES
 from app.models.crm import DataVerification
 from app.models.education import Country, Program, University
-from app.services.destinations import APPROVED_DESTINATIONS, APPROVED_REGIONS
+from app.services.destinations import CANONICAL_SCOPES, OUT_OF_SCOPE_DESTINATIONS, SCOPE_PARENT
 
 #: The Bangladesh evidence axis. Each destination gets exactly one of these, derived from what is on
 #: record - never inferred from a general international-admissions page.
@@ -77,15 +77,23 @@ def _bd_state(db: Session, *, university_ids: List[int]) -> str:
 
 
 def destination_coverage(db: Session) -> Dict[str, Any]:
-    """Coverage for all 17 destination scopes, each with numerators *and* denominators.
+    """Coverage across the **seventeen** canonical destination scopes, with explicit denominators.
 
-    ``scopes_covered`` counts a scope only when at least one institution there carries an official
-    institutional admissions source. The response states that denominator explicitly so the number
-    can be read as "N of 17 scopes ..." and never as a percentage of nothing.
+    The denominator is ``CANONICAL_SCOPES`` - sixteen sovereign countries plus Scotland as the
+    ``GB-SCT`` region - not the raw count of country rows. Campaign 77's dashboard counted eighteen
+    because it summed the seventeen sovereign rows (which include the out-of-scope Italy row) and then
+    added the Scotland region on top. Italy is now reported as *in the catalogue, out of scope* and
+    never enters the denominator; Scotland is represented as a region of the UK and is counted once.
+
+    Counting rules that keep Scotland from being double counted:
+
+    * a scope is **covered** (0/1) when it has at least one institution carrying an official source;
+      a Scottish institution is UK coverage and also Scotland coverage - the two are distinct
+      *statements about a scope*, not two buckets to be summed;
+    * ``distinct_institutions`` at the summary level de-duplicates by university id, so a Scottish
+      institution is counted once no matter which scopes list it.
     """
     countries = {c.id: c for c in db.execute(select(Country)).scalars()}
-
-    # Institutions grouped by their owning country (regions are counted under their own scope too).
     unis = list(db.execute(select(University)).scalars())
     programs = list(db.execute(select(Program)).scalars())
     programs_by_uni: Dict[int, List[Program]] = {}
@@ -93,27 +101,29 @@ def destination_coverage(db: Session) -> Dict[str, Any]:
         if p.university_id is not None:
             programs_by_uni.setdefault(p.university_id, []).append(p)
 
-    # Verified/needs-review/conflict counts per destination, from the register.
-    uni_ids_by_country: Dict[int, set[int]] = {}
-    for u in unis:
-        if u.country_id is not None:
-            uni_ids_by_country.setdefault(u.country_id, set()).add(u.id)
+    by_iso2: Dict[str, Country] = {}
+    for c in countries.values():
+        iso = (c.iso_code or c.iso2 or "").upper()
+        if iso:
+            by_iso2.setdefault(iso, c)
 
-    # Scope order: the approved sovereign destinations first, then the approved regions (Scotland).
-    scopes: List[Dict[str, Any]] = []
-    seen_country_ids: set[int] = set()
+    def _id_for(u: University, *, as_region: bool) -> Optional[int]:
+        return u.region_id if as_region else u.country_id
 
-    def _scope_row(iso2: str, name: str, region: str, row: Optional[Country]) -> Dict[str, Any]:
+    def _scope_row(iso2: str, name: str, region: str, kind: str,
+                   row: Optional[Country]) -> Dict[str, Any]:
         if row is None:
             return {
-                "iso2": iso2, "name": name, "region": region, "present_in_catalogue": False,
+                "iso2": iso2, "name": name, "region": region, "kind": kind,
+                "parent": SCOPE_PARENT.get(iso2), "present_in_catalogue": False,
                 "institutions": 0, "institutions_with_official_source": 0,
                 "programmes": 0, "programmes_with_official_source": 0,
                 "verified_claims": 0, "needs_review_claims": 0, "outdated_claims": 0,
                 "conflicting_claims": 0, "bangladesh_evidence": BD_SOURCE_NOT_FOUND,
             }
-        ids = uni_ids_by_country.get(row.id, set())
-        scope_unis = [u for u in unis if u.id in ids]
+        as_region = kind == "REGION"
+        scope_unis = [u for u in unis if _id_for(u, as_region=as_region) == row.id]
+        ids = {u.id for u in scope_unis}
         scope_programs = [p for u in scope_unis for p in programs_by_uni.get(u.id, [])]
         counts: Dict[str, int] = {}
         if ids:
@@ -125,7 +135,8 @@ def destination_coverage(db: Session) -> Dict[str, Any]:
             ).all()
             counts = {str(k): int(v) for k, v in claim_rows}
         return {
-            "iso2": iso2, "name": name, "region": region, "present_in_catalogue": True,
+            "iso2": iso2, "name": name, "region": region, "kind": kind,
+            "parent": SCOPE_PARENT.get(iso2), "present_in_catalogue": True,
             "institutions": len(scope_unis),
             "institutions_with_official_source": sum(1 for u in scope_unis if _has_official_source(u)),
             "programmes": len(scope_programs),
@@ -138,44 +149,49 @@ def destination_coverage(db: Session) -> Dict[str, Any]:
             "bangladesh_evidence": _bd_state(db, university_ids=list(ids)),
         }
 
-    by_iso2: Dict[str, Country] = {}
-    for c in countries.values():
-        iso = (c.iso_code or c.iso2 or "").upper()
-        if iso:
-            by_iso2.setdefault(iso, c)
+    scopes = [_scope_row(iso, name, region, kind, by_iso2.get(iso))
+              for iso, name, region, kind in CANONICAL_SCOPES]
 
-    for iso2, name, region, _flag in APPROVED_DESTINATIONS:
-        row = by_iso2.get(iso2)
-        if row is not None:
-            seen_country_ids.add(row.id)
-        scopes.append(_scope_row(iso2, name, region, row))
-    for iso_code, name, _parent, region, _flag in APPROVED_REGIONS:
-        row = by_iso2.get(iso_code)
-        if row is not None:
-            seen_country_ids.add(row.id)
-        scopes.append(_scope_row(iso_code, name, region, row))
-
-    # Any destination in the catalogue that is not one of the approved scopes is reported, not hidden.
+    canonical_ids = {iso for iso, _n, _r, _k in CANONICAL_SCOPES}
+    # Study destinations present in the catalogue that are NOT one of the seventeen scopes (Italy
+    # today). Reported, never counted, never deleted - changing this is a product decision.
     extra = [
-        {"iso2": (c.iso_code or c.iso2 or ""), "name": c.name}
+        {
+            "iso2": (c.iso_code or c.iso2 or ""),
+            "name": c.name,
+            "in_catalogue": True,
+            "counted_in_denominator": False,
+            "reason": ("seeded catalogue destination that is not one of the seventeen product "
+                       "scopes; adding it as a real destination requires explicit product "
+                       "authorization, and it is not reflected in any coverage percentage"),
+            "known_out_of_scope": (c.iso_code or c.iso2 or "").upper() in OUT_OF_SCOPE_DESTINATIONS,
+        }
         for c in countries.values()
-        if c.is_study_destination and c.id not in seen_country_ids
+        if c.is_study_destination
+        and (c.iso_code or c.iso2 or "").upper() not in canonical_ids
     ]
 
     covered = [s for s in scopes if s["institutions_with_official_source"] > 0]
     bd_verified = [s for s in scopes if s["bangladesh_evidence"] == BD_VERIFIED]
+    # Distinct institutions across the canonical scopes, so a Scottish uni is not counted twice.
+    distinct_uni_ids = {u.id for u in unis
+                        if u.country_id in {r.id for i, r in by_iso2.items() if i in canonical_ids}}
+    total = len(scopes)
     return {
         "scopes": scopes,
         "summary": {
-            # Numeric numerators and denominators, and the exact sentence they support.
-            "scopes_total": len(scopes),
+            "scopes_total": total,
+            "scopes_expected": len(CANONICAL_SCOPES),
             "scopes_present_in_catalogue": sum(1 for s in scopes if s["present_in_catalogue"]),
             "scopes_covered": len(covered),
-            "coverage_statement": (f"{len(covered)} of {len(scopes)} destination scopes have at least "
+            "distinct_institutions": len(distinct_uni_ids),
+            "coverage_statement": (f"{len(covered)} of {total} destination scopes have at least "
                                    f"one institution with an official institutional admissions source."),
             "bangladesh_verified_scopes": len(bd_verified),
-            "bangladesh_statement": (f"{len(bd_verified)} of {len(scopes)} destination scopes hold at "
+            "bangladesh_statement": (f"{len(bd_verified)} of {total} destination scopes hold at "
                                      f"least one human-verified Bangladesh evidence claim."),
+            "denominator": ("the seventeen canonical product scopes: sixteen sovereign countries plus "
+                            "Scotland as the GB-SCT region; Italy is in the catalogue but out of scope"),
         },
         "additional_destinations_in_catalogue": extra,
         "definitions": {
@@ -185,6 +201,8 @@ def destination_coverage(db: Session) -> Dict[str, Any]:
             "bangladesh_evidence": ("derived from university claims in the Bangladesh field family; "
                                     "SOURCE_NOT_FOUND means no evidence was captured, never that the "
                                     "university is ineligible."),
+            "scotland": ("GB-SCT is a region of the United Kingdom, represented as its own scope but "
+                         "never summed with GB as if the institution buckets were disjoint."),
         },
     }
 
